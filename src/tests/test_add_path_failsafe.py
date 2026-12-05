@@ -40,7 +40,7 @@ async def test_matched_existing_item_gets_no_attachment_and_no_modification():
         return _paper()
 
     with (
-        patch("zotmcp.source_resolver.resolve_paper", fake_resolve),
+        patch("zotmcp.reference_resolver.resolve_paper", fake_resolve),
         patch.object(zm, "_get_writer", return_value=writer),
     ):
         out = await _call(

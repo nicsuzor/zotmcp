@@ -1343,122 +1343,128 @@ async def resolve_and_create(
     collection_key: Optional[str] = None,
     store_pdf: bool = True,
 ) -> ResolveAndCreateOutput:
-    """One-shot: resolve a paper identifier (DOI or arXiv ID) to metadata + PDF,
-    then create the Zotero item and link the PDF attachment if a free PDF is found.
+    """One-shot: resolve a reference to metadata (+ a free PDF), match it against the
+    library, and create the Zotero item only if it is not already there.
 
-    Resolution chain:
-      - arXiv ID → arXiv API (always has PDF)
-      - DOI → CrossRef (metadata) + Unpaywall (OA PDF) + Semantic Scholar (fallback)
+    ``identifier`` may be a DOI, an arXiv id, an ISBN, a web URL, or a free-text
+    journal-article citation. Sources, tried in order and skipped (not faked) when
+    they fail:
+      - arXiv id  -> arXiv API (always has a PDF)
+      - DOI       -> Crossref + Unpaywall + Semantic Scholar, merged with
+                     translation-server (volume, issue, pages, publisher, ISSN)
+      - ISBN      -> translation-server, then Open Library
+      - URL       -> translation-server (Zotero's site translators)
+      - citation  -> parsed (AGLC/OSCOLA, Bluebook, Harvard), then Crossref, OpenAlex
+                     and Semantic Scholar title search; a hit is accepted only when
+                     title, first author, year and journal all agree. If no source
+                     confirms it the record is built from the citation text and tagged
+                     ``zotmcp-review/citation-only``.
+
+    The matcher then runs (see create_item): an existing item is returned untouched;
+    a fuzzy match creates a new item tagged ``zotmcp-review/possible-duplicate``.
+    A reference that is already in the library gets no attachment (the existing item
+    is not modified): the result says ``pdf_attachment: "skipped_existing_item"`` and
+    returns ``pdf_url`` so the caller can attach deliberately.
 
     If ZOTERO_API_KEY/ZOTERO_LIBRARY_ID are not set, returns resolution metadata
     only (no Zotero write) — useful for testing the pipeline.
 
-    When store_pdf=True (default) and a free PDF is found, the PDF bytes are
-    downloaded and uploaded as a STORED (imported_file) attachment so Zotero
-    text-extracts it — making the item eligible for the full-text semantic index
-    on the next vectorization sync. If the download fails or the content is not a
-    real PDF, it falls back to a linked_url attachment (metadata-only, not
-    full-text searchable). store_pdf=False forces the linked_url path.
+    When store_pdf=True (default) and a free PDF is found for a NEW item, the PDF
+    bytes are uploaded as a STORED (imported_file) attachment so Zotero text-extracts
+    it. If that fails it falls back to a linked_url attachment (not full-text
+    searchable); store_pdf=False forces the linked_url path.
 
     Args:
-        identifier: DOI or arXiv ID (e.g. "2605.29800", "10.1234/xyz").
+        identifier: DOI, arXiv id, ISBN, URL, or citation text.
         incoming_tag: Tag for the created item (for reversible batch deletion).
         collection_key: Optional Zotero collection key.
-        store_pdf: If True (default), upload PDF bytes as a stored attachment so
-            the item becomes full-text searchable. If False, only link the URL.
+        store_pdf: If True (default), upload PDF bytes as a stored attachment.
 
     Returns:
-        {"item_key", "created", "existing_key", "pdf_url", "pdf_source", "title",
-         "pdf_attachment"} where pdf_attachment is "stored", "linked", or "none".
+        {"item_key", "created", "existing_key", "matched_by", "pdf_url", "pdf_source",
+         "title", "pdf_attachment" ("stored", "linked", "skipped_existing_item" or
+         "none"), "sources", "verified", "citation_key", "item", "review_keys",
+         "notes"}
 
     Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars for Zotero write.
-    Without credentials, returns resolved metadata + error key.
     """
-    from zotmcp.source_resolver import resolve_paper
+    from zotmcp.reference_resolver import ResolutionError, resolve_reference
 
     try:
-        paper = await resolve_paper(identifier)
+        ref = await resolve_reference(identifier)
+    except ResolutionError as e:
+        raise ToolError(
+            f"Failed to resolve {identifier!r}: {e} | {'; '.join(e.notes)}"
+        ) from e
     except Exception as e:
-        raise ToolError(f"Failed to resolve paper {identifier}: {e}") from e
+        raise ToolError(f"Failed to resolve {identifier!r}: {e}") from e
 
-    # Build creators list for Zotero
-    creators: list[dict] = []
-    for author_name in paper.authors:
-        # Split "First Last" → firstName/lastName; handle single-word names
-        parts = author_name.rsplit(" ", 1)
-        if len(parts) == 2:
-            creators.append(
-                {
-                    "firstName": parts[0],
-                    "lastName": parts[1],
-                    "creatorType": "author",
-                }
-            )
-        else:
-            creators.append({"name": author_name, "creatorType": "author"})
-
-    # Attempt Zotero write
     try:
         writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
     except ValueError as e:
-        # No credentials — return resolution result only
+        # No credentials: return the resolution only
         return {
             "error": str(e),
-            "title": paper.title,
-            "authors": paper.authors,
-            "year": paper.year,
-            "doi": paper.doi,
-            "arxiv_id": paper.arxiv_id,
-            "item_type": paper.item_type,
-            "pdf_url": paper.pdf_url,
-            "pdf_source": paper.pdf_source,
+            "title": ref.metadata.get("title"),
+            "item_type": ref.item_type,
+            "authors": [
+                " ".join(
+                    filter(
+                        None, [c.get("firstName"), c.get("lastName") or c.get("name")]
+                    )
+                )
+                for c in ref.metadata.get("creators", [])
+            ],
+            "year": (ref.metadata.get("date") or "")[:4] or None,
+            "doi": ref.metadata.get("doi"),
+            "metadata": ref.metadata,
+            "pdf_url": ref.pdf_url,
+            "pdf_source": ref.pdf_source,
+            "sources": ref.sources,
+            "verified": ref.verified,
+            "notes": ref.notes,
             "identifier": identifier,
             "resolved": True,
         }
 
-    metadata: dict = {"title": paper.title, "creators": creators}
-    if paper.year:
-        metadata["date"] = str(paper.year)
-    if paper.doi:
-        metadata["doi"] = paper.doi
-    if paper.abstract:
-        metadata["abstractNote"] = paper.abstract
-    if paper.extra:
-        metadata["extra"] = paper.extra
-
-    result = await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: writer.create_item(
-            item_type=paper.item_type,
-            metadata=metadata,
-            collection_key=collection_key,
-            dedupe_by="match",
-            incoming_tag=incoming_tag,
-        ),
-    )
+    try:
+        result = await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: writer.create_item(
+                item_type=ref.item_type,
+                metadata=ref.metadata,
+                collection_key=collection_key,
+                dedupe_by="match",
+                incoming_tag=incoming_tag,
+                tags=ref.tags,
+            ),
+        )
+    except Exception as e:
+        raise ToolError(f"Failed to create item for {identifier!r}: {e}") from e
 
     item_key = result["item_key"]
 
     # Attach PDF if available. Prefer a STORED attachment (uploads bytes → Zotero
     # text-extracts → full-text searchable). Fall back to a linked_url attachment
-    # if storing fails, so the reference is never lost.
+    # if storing fails, so the reference is never lost. Never attach to an item that
+    # already existed.
     pdf_attachment = "none"
-    if paper.pdf_url and not result["created"]:
-        # Fail-safe: the reference is already in the library; do not touch that item.
-        # The caller can attach deliberately with import_attachment/link_attachment.
+    attachment_error = None
+    if ref.pdf_url and not result["created"]:
         pdf_attachment = "skipped_existing_item"
-    elif paper.pdf_url:
+    elif ref.pdf_url:
         loop = asyncio.get_event_loop()
         if store_pdf:
             try:
                 await loop.run_in_executor(
                     None,
                     lambda: writer.add_stored_attachment_from_url(
-                        item_key, paper.pdf_url, "Full Text PDF"
+                        item_key, ref.pdf_url, "Full Text PDF"
                     ),
                 )
                 pdf_attachment = "stored"
             except Exception as e:
+                attachment_error = str(e)
                 logger.warning(
                     f"Stored PDF attachment failed for {item_key}, "
                     f"falling back to linked_url: {e}"
@@ -1468,7 +1474,7 @@ async def resolve_and_create(
                 await loop.run_in_executor(
                     None,
                     lambda: writer.add_attachment_from_url(
-                        item_key, paper.pdf_url, "PDF"
+                        item_key, ref.pdf_url, "PDF"
                     ),
                 )
                 pdf_attachment = "linked"
@@ -1479,14 +1485,18 @@ async def resolve_and_create(
         "item_key": item_key,
         "created": result["created"],
         "existing_key": result["existing_key"],
-        "pdf_url": paper.pdf_url,
-        "pdf_source": paper.pdf_source,
-        "title": paper.title,
-        "pdf_attachment": pdf_attachment,
         "matched_by": result.get("matched_by"),
+        "pdf_url": ref.pdf_url,
+        "pdf_source": ref.pdf_source,
+        "title": ref.metadata.get("title"),
+        "pdf_attachment": pdf_attachment,
+        "pdf_attachment_error": attachment_error,
+        "sources": ref.sources,
+        "verified": ref.verified,
         "citation_key": result.get("citation_key"),
         "item": result.get("item"),
         "review_keys": result.get("review_keys"),
+        "notes": ref.notes,
     }
 
 
