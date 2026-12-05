@@ -27,6 +27,70 @@ from zotmcp.search_utils import (
 )
 
 
+def _resolve_citation_key_where(
+    collection, allowed_keys: set[str]
+) -> tuple[Optional[dict], bool]:
+    """Build a ChromaDB `where` filter matching `allowed_keys` case-insensitively across flat and nested keys.
+
+    Returns (where_clause, has_matches). If `where_clause` is None and `has_matches`
+    is True, an unfiltered query with post-filtering is needed.
+    """
+    metadatas = None
+    try:
+        res = collection.get(where={"chunk_index": 0}, include=["metadatas"])
+        if (
+            isinstance(res, dict)
+            and isinstance(res.get("metadatas"), list)
+            and res["metadatas"]
+        ):
+            metadatas = res["metadatas"]
+    except Exception:
+        pass
+
+    if metadatas is None:
+        res = collection.get(include=["metadatas"])
+        if isinstance(res, dict) and isinstance(res.get("metadatas"), list):
+            metadatas = res["metadatas"]
+
+    if metadatas is None:
+        return None, True
+
+    flat_keys: set[str] = set()
+    nested_item_keys: set[str] = set()
+    nested_doc_ids: set[str] = set()
+    needs_unfiltered = False
+
+    for meta in metadatas:
+        if not filter_by_citation_keys(meta, allowed_keys):
+            continue
+        raw_flat = meta.get("citation_key")
+        if isinstance(raw_flat, str) and raw_flat.strip():
+            flat_keys.add(raw_flat.strip())
+        elif meta.get("item_key"):
+            nested_item_keys.add(str(meta["item_key"]))
+        elif meta.get("document_id"):
+            nested_doc_ids.add(str(meta["document_id"]))
+        else:
+            needs_unfiltered = True
+
+    if needs_unfiltered:
+        return None, True
+
+    clauses: list[dict] = []
+    if flat_keys:
+        clauses.append({"citation_key": {"$in": sorted(flat_keys)}})
+    if nested_item_keys:
+        clauses.append({"item_key": {"$in": sorted(nested_item_keys)}})
+    if nested_doc_ids:
+        clauses.append({"document_id": {"$in": sorted(nested_doc_ids)}})
+
+    if not clauses:
+        return None, False
+    if len(clauses) == 1:
+        return clauses[0], True
+    return {"$or": clauses}, True
+
+
 async def _semantic_candidates(
     search_tool: ChromaDBSearchTool,
     collection,
@@ -38,25 +102,35 @@ async def _semantic_candidates(
     if citation_keys is None:
         return await search_tool.search(query=query, n_results=n_results)
 
-    raw_keys = [k.strip() for k in citation_keys if isinstance(k, str) and k.strip()]
-    if not raw_keys:
+    allowed_keys = normalize_citation_keys(citation_keys)
+    if not allowed_keys:
         return []
 
     query_n = n_results
+    count = None
     if hasattr(collection, "count"):
-        count = collection.count()
-        if isinstance(count, int):
-            if count == 0:
+        count_val = collection.count()
+        if isinstance(count_val, int):
+            if count_val == 0:
                 return []
+            count = count_val
             query_n = min(n_results, count)
 
-    results = await asyncio.to_thread(
-        collection.query,
-        query_texts=[query],
-        n_results=query_n,
-        where={"citation_key": {"$in": raw_keys}},
-        include=["documents", "metadatas", "distances"],
+    where, has_matches = await asyncio.to_thread(
+        _resolve_citation_key_where, collection, allowed_keys
     )
+    if not has_matches:
+        return []
+
+    query_kwargs = {
+        "query_texts": [query],
+        "n_results": count if (where is None and count is not None) else query_n,
+        "include": ["documents", "metadatas", "distances"],
+    }
+    if where is not None:
+        query_kwargs["where"] = where
+
+    results = await asyncio.to_thread(collection.query, **query_kwargs)
 
     candidates = []
     ids = results.get("ids") or []
