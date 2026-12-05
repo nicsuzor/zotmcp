@@ -161,6 +161,10 @@ def _same_work_title(a: str, b: str) -> bool:
         for tok in ta[i1:i2] + tb[j1:j2]:
             if not (tok.isalpha() and len(tok) >= 5 and tok not in _ORDINALS):
                 return False
+        if i2 - i1 == 1 and j2 - j1 == 1:
+            x, y = ta[i1], tb[j1]
+            if x.endswith(y) or y.endswith(x):  # legal / illegal, social / antisocial
+                return False
     return True
 
 
@@ -178,6 +182,12 @@ def _initials_agree(a, b) -> bool:
     """Same surname is not same person: when both give a first name, initials must agree."""
     ia, ib = _first_initial(a), _first_initial(b)
     return not ia or not ib or ia == ib
+
+
+def _dois_conflict(in_doi: str, data: dict) -> bool:
+    """Two different DOIs are two works (an article and its reply or companion)."""
+    have = item_dois(data)
+    return bool(in_doi and have and in_doi not in have)
 
 
 def _type_compatible(a, b) -> bool:
@@ -401,6 +411,7 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
         )
         if (
             sim >= MATCH_TITLE_THRESHOLD
+            and not _dois_conflict(in_doi, d)
             and _type_compatible(incoming.get("itemType"), d.get("itemType"))
             and author_eq
             and year_ok

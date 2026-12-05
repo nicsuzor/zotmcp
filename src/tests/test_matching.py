@@ -564,3 +564,40 @@ def test_book_review_does_not_match_the_reviewed_book():
         _cand("A Specific Long Title About Platforms"),
     )
     assert d.status != "match"
+
+
+def test_conflicting_dois_are_two_works():
+    cand = [
+        {
+            "key": "D",
+            "data": {
+                "itemType": "journalArticle",
+                "title": "A Specific Long Title About Platforms",
+                "creators": SM,
+                "date": "2019",
+                "DOI": "10.1234/b",
+            },
+        }
+    ]
+    d = decide(
+        {
+            "title": "A Specific Long Title About Platforms",
+            "creators": SM,
+            "date": "2019",
+            "doi": "10.1234/a",
+        },
+        cand,
+    )
+    assert d.status != "match"
+
+
+def test_prefix_negation_in_a_long_title_is_not_a_spelling_variant():
+    d = decide(
+        {
+            "title": "Why Legal Content Moderation Should Be Left To Platforms Alone",
+            "creators": SM,
+            "date": "2019",
+        },
+        _cand("Why Illegal Content Moderation Should Be Left To Platforms Alone"),
+    )
+    assert d.status != "match"
