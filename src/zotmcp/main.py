@@ -75,6 +75,7 @@ from zotmcp.models import (  # noqa: E402
     CitationKeySearchOutput,
     CollectionInfoOutput,
     CreateItemOutput,
+    FindItemsLiveOutput,
     GetItemLiveOutput,
     DoiSearchOutput,
     ImportAttachmentOutput,
@@ -1215,6 +1216,54 @@ async def get_item_live(item_key: str) -> GetItemLiveOutput:
         raise ToolError(f"{e} (item_key={item_key})") from e
 
 
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def find_items_live(
+    tag: Optional[str] = None,
+    query: Optional[str] = None,
+    qmode: Optional[str] = None,
+    item_type: Optional[str] = None,
+    limit: int = 500,
+) -> FindItemsLiveOutput:
+    """List library items straight from the Zotero API, by tag and/or search.
+
+    Unlike search (which reads the local vector cache and cannot see items added since
+    its last sync) this reflects the library now. Use it to list everything carrying a
+    tag (for example an ``incoming_tag`` batch) or to run Zotero's own search:
+    ``qmode="everything"`` searches all fields AND the full text of stored PDFs, so a
+    PDF stored by resolve_and_create is found by a phrase from its text.
+
+    Args:
+        tag: exact tag; items carrying it.
+        query: search text.
+        qmode: "titleCreatorYear" (default for a query) or "everything".
+        item_type: restrict to a Zotero item type (e.g. "book").
+        limit: most items to return (default and maximum 500).
+
+    Returns:
+        {"count", "truncated", "items": [{key, version, itemType, title, creators, date,
+        DOI, citationKey, tags, ...}]}
+
+    Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
+    """
+    try:
+        writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+    try:
+        return await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: writer.find_items(
+                tag=tag,
+                query=query,
+                qmode=qmode,
+                item_type=item_type,
+                limit=limit,
+            ),
+        )
+    except Exception as e:
+        raise ToolError(str(e)) from e
+
+
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 async def add_tags(item_key: str, tags: list[str]) -> AddTagsOutput:
     """Add tags to an existing Zotero item. Idempotent — skips tags already present.
@@ -1342,6 +1391,8 @@ async def resolve_and_create(
     incoming_tag: str = "incoming/tja-2026-06",
     collection_key: Optional[str] = None,
     store_pdf: bool = True,
+    expect_title: Optional[str] = None,
+    expect_author: Optional[str] = None,
 ) -> ResolveAndCreateOutput:
     """One-shot: resolve a reference to metadata (+ a free PDF), match it against the
     library, and create the Zotero item only if it is not already there.
@@ -1352,7 +1403,13 @@ async def resolve_and_create(
       - arXiv id  -> arXiv API (always has a PDF)
       - DOI       -> Crossref + Unpaywall + Semantic Scholar, merged with
                      translation-server (volume, issue, pages, publisher, ISSN)
-      - ISBN      -> translation-server, then Open Library
+      - ISBN      -> translation-server, Open Library and Crossref. The work is taken
+                     only when the sources confirm it: translation-server's record if no
+                     other source contradicts it, or two sources that agree. A lone
+                     Open Library record, or sources that disagree, create NOTHING: the
+                     result is ``status: "needs_review"`` with the ``candidates`` each
+                     source gave. ``expect_title`` / ``expect_author`` name the work the
+                     ISBN should be; a record is then accepted only if it matches them.
       - URL       -> translation-server (Zotero's site translators)
       - citation  -> parsed (AGLC/OSCOLA, Bluebook, Harvard), then Crossref, OpenAlex
                      and Semantic Scholar title search; a hit is accepted only when
@@ -1379,6 +1436,8 @@ async def resolve_and_create(
         incoming_tag: Tag for the created item (for reversible batch deletion).
         collection_key: Optional Zotero collection key.
         store_pdf: If True (default), upload PDF bytes as a stored attachment.
+        expect_title, expect_author: for an ISBN, the title / first-author surname the
+            work should have; a source record is accepted only if it matches.
 
     Returns:
         {"item_key", "created", "existing_key", "matched_by", "pdf_url", "pdf_source",
@@ -1388,10 +1447,27 @@ async def resolve_and_create(
 
     Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars for Zotero write.
     """
-    from zotmcp.reference_resolver import ResolutionError, resolve_reference
+    from zotmcp.reference_resolver import (
+        NotConfirmed,
+        ResolutionError,
+        resolve_reference,
+    )
 
     try:
-        ref = await resolve_reference(identifier)
+        ref = await resolve_reference(
+            identifier, expect_title=expect_title, expect_author=expect_author
+        )
+    except NotConfirmed as e:
+        return {
+            "item_key": None,
+            "created": False,
+            "status": "needs_review",
+            "verified": False,
+            "error": str(e),
+            "candidates": e.candidates,
+            "notes": e.notes,
+            "identifier": identifier,
+        }
     except ResolutionError as e:
         raise ToolError(
             f"Failed to resolve {identifier!r}: {e} | {'; '.join(e.notes)}"
@@ -1450,19 +1526,21 @@ async def resolve_and_create(
     # already existed.
     pdf_attachment = "none"
     attachment_error = None
+    fulltext = None
     if ref.pdf_url and not result["created"]:
         pdf_attachment = "skipped_existing_item"
     elif ref.pdf_url:
         loop = asyncio.get_event_loop()
         if store_pdf:
             try:
-                await loop.run_in_executor(
+                stored = await loop.run_in_executor(
                     None,
                     lambda: writer.add_stored_attachment_from_url(
-                        item_key, ref.pdf_url, "Full Text PDF"
+                        item_key, ref.pdf_url, "Full Text PDF", index_fulltext=True
                     ),
                 )
                 pdf_attachment = "stored"
+                fulltext = (stored or {}).get("fulltext")
             except Exception as e:
                 attachment_error = str(e)
                 logger.warning(
@@ -1491,6 +1569,7 @@ async def resolve_and_create(
         "title": ref.metadata.get("title"),
         "pdf_attachment": pdf_attachment,
         "pdf_attachment_error": attachment_error,
+        "fulltext": fulltext,
         "sources": ref.sources,
         "verified": ref.verified,
         "citation_key": result.get("citation_key"),

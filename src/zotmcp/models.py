@@ -263,6 +263,16 @@ class GetItemLiveOutput(BaseModel):
     error: Optional[str] = None
 
 
+class FindItemsLiveOutput(BaseModel):
+    """Output of the ``find_items_live`` tool."""
+
+    model_config = ConfigDict(extra="allow")
+
+    count: int
+    truncated: bool = False
+    items: list[dict]
+
+
 class AddTagsOutput(BaseModel):
     """Output of the ``add_tags`` tool."""
 
@@ -316,3 +326,6 @@ class ResolveAndCreateOutput(BaseModel):
     verified: Optional[bool] = None
     notes: Optional[list[str]] = None
     pdf_attachment_error: Optional[str] = None
+    fulltext: Optional[dict] = None
+    status: Optional[str] = None
+    candidates: Optional[list[dict]] = None

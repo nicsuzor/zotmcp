@@ -11,6 +11,7 @@ Requires env vars:
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
@@ -21,6 +22,7 @@ from typing import Optional
 
 import httpx
 from pyzotero import zotero
+from pyzotero import zotero_errors as ze
 
 from zotmcp.citekey import make_citation_key
 from zotmcp.matching import (
@@ -29,6 +31,7 @@ from zotmcp.matching import (
     decide,
     first_author_surname,
     normalize_doi,
+    normalize_isbn,
     normalize_title,
     year_of,
 )
@@ -56,6 +59,44 @@ PDF_DOWNLOAD_UA = (
     "academic-library-ingest"
 )
 PDF_MAX_BYTES = 100 * 1024 * 1024  # 100 MB guard against runaway downloads
+
+# Full text sent to Zotero's fulltext endpoint for a PDF zotmcp itself stored. Zotero
+# clients cap indexing in the same region; the rest of a very long PDF is simply not
+# indexed (indexedPages < totalPages says so).
+FULLTEXT_MAX_CHARS = 500_000
+FIND_PAGE = 100
+FIND_MAX = 500
+
+
+def extract_pdf_text(
+    pdf: bytes, max_chars: int = FULLTEXT_MAX_CHARS
+) -> tuple[str, int, int]:
+    """Text of a PDF as (text, indexed_pages, total_pages), stopping at ``max_chars``."""
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LTTextContainer
+    from pdfminer.pdfpage import PDFPage
+
+    chunks: list[str] = []
+    chars = 0
+    indexed = 0
+    for layout in extract_pages(io.BytesIO(pdf)):
+        page = "".join(
+            el.get_text() for el in layout if isinstance(el, LTTextContainer)
+        )
+        chunks.append(page)
+        chars += len(page)
+        indexed += 1
+        if chars >= max_chars:
+            break
+    total = sum(1 for _ in PDFPage.get_pages(io.BytesIO(pdf)))
+    return "".join(chunks).replace("\x00", "")[:max_chars], indexed, total
+
+
+def _isbn10_check(core9: str) -> str:
+    """ISBN-10 check character for its first nine digits."""
+    total = sum((10 - i) * int(d) for i, d in enumerate(core9))
+    c = (11 - total % 11) % 11
+    return "X" if c == 10 else str(c)
 
 
 def _safe_pdf_filename(title: str) -> str:
@@ -158,14 +199,22 @@ class ZoteroWriter:
     def find_candidates(self, metadata: dict) -> list[dict]:
         """Fetch library items that could be the incoming reference.
 
-        Three queries, unioned by key: the DOI over all fields (finds DOIs held in
-        Extra), the leading title words, and first-author surname + year. Any query
-        that cannot complete raises (see ``_lookup``).
+        Queries, unioned by key: the DOI and the ISBN (13 and 10 digit forms) over all
+        fields (finds identifiers held in Extra), the leading title words, and
+        first-author surname + year. Any query that cannot complete raises (see
+        ``_lookup``).
         """
         queries: list[dict] = []
         doi = normalize_doi(metadata.get("doi", "") or "")
         if doi:
             queries.append({"q": doi, "qmode": "everything"})
+        isbn = normalize_isbn((metadata.get("fields") or {}).get("ISBN", "") or "")
+        if isbn:
+            queries.append({"q": isbn, "qmode": "everything"})
+            if isbn.startswith("978"):
+                queries.append(
+                    {"q": isbn[3:12] + _isbn10_check(isbn[3:12]), "qmode": "everything"}
+                )
         tokens = normalize_title(metadata.get("title", "") or "").split()[:7]
         if tokens:
             queries.append({"q": " ".join(tokens)})
@@ -192,6 +241,50 @@ class ZoteroWriter:
                 if len(page) < CANDIDATE_LIMIT:
                     break
         return list(found.values())
+
+    def find_items(
+        self,
+        tag: Optional[str] = None,
+        query: Optional[str] = None,
+        qmode: Optional[str] = None,
+        item_type: Optional[str] = None,
+        limit: int = FIND_MAX,
+    ) -> dict:
+        """List top-level library items by tag and/or search, straight from the API.
+
+        ``tag`` is Zotero's exact tag filter; ``query`` with ``qmode="everything"``
+        searches all fields AND the full text of stored attachments (a parent whose
+        attachment text matches is returned). Pages through the results (paced by
+        ``_lookup``) up to ``limit`` items; ``truncated`` says more exist.
+        """
+        if qmode not in (None, "titleCreatorYear", "everything"):
+            raise ZoteroWriteError("qmode must be 'titleCreatorYear' or 'everything'")
+        if not (tag or query):
+            raise ZoteroWriteError("Give a tag or a query")
+        kw: dict = {}
+        if tag:
+            kw["tag"] = tag
+        if query:
+            kw["q"] = query
+            kw["qmode"] = qmode or "titleCreatorYear"
+        if item_type:
+            kw["itemType"] = item_type
+        limit = max(1, min(int(limit), FIND_MAX))
+        out: list[dict] = []
+        start = 0
+        truncated = False
+        while True:
+            want = min(FIND_PAGE, limit - len(out))
+            page = self._lookup(self._zot.top, limit=want, start=start, **kw) or []
+            out.extend(self._summarise(i) for i in page)
+            start += len(page)
+            if len(page) < want:
+                break
+            if len(out) >= limit:
+                more = self._lookup(self._zot.top, limit=1, start=start, **kw) or []
+                truncated = bool(more)
+                break
+        return {"count": len(out), "truncated": truncated, "items": out}
 
     def match_reference(self, metadata: dict) -> tuple[MatchDecision, list[dict]]:
         """Run the fail-safe matcher (see ``zotmcp.matching``) against live candidates."""
@@ -636,12 +729,55 @@ class ZoteroWriter:
             )
         return content
 
+    def _write_fulltext(self, attachment_key: str, pdf: bytes) -> dict:
+        """Send the text of a PDF this call just stored to Zotero's fulltext endpoint.
+
+        Zotero's own full-text search (``qmode=everything``) reads that index, and only
+        Zotero desktop clients normally fill it, so a stored PDF added by the API would
+        otherwise not be findable. Never overwrites: an attachment that already has
+        full-text content is left as it is. Failure is reported in the result, never
+        raised, and never undoes the stored attachment.
+        """
+        try:
+            text, indexed_pages, total_pages = extract_pdf_text(pdf)
+        except Exception as e:
+            return {"status": "error", "error": f"text extraction failed: {e!r}"}
+        if not text.strip():
+            return {"status": "empty", "error": "no extractable text (scanned PDF?)"}
+        try:
+            try:
+                have = self._retry_on_rate_limit(
+                    self._zot.fulltext_item, attachment_key
+                )
+            except ze.ResourceNotFoundError:
+                have = None
+            if isinstance(have, dict) and (have.get("content") or "").strip():
+                return {"status": "kept_existing"}
+            self._retry_on_rate_limit(
+                self._zot.set_fulltext,
+                attachment_key,
+                {
+                    "content": text,
+                    "indexedPages": indexed_pages,
+                    "totalPages": total_pages,
+                },
+            )
+        except Exception as e:
+            return {"status": "error", "error": f"{type(e).__name__}: {e}"}
+        return {
+            "status": "indexed",
+            "chars": len(text),
+            "indexed_pages": indexed_pages,
+            "total_pages": total_pages,
+        }
+
     def add_stored_attachment_from_url(
         self,
         item_key: str,
         url: str,
         title: str = "Full Text PDF",
         timeout: float = PDF_DOWNLOAD_TIMEOUT,
+        index_fulltext: bool = False,
     ) -> dict:
         """Download a PDF and upload it as a STORED (imported_file) attachment.
 
@@ -658,6 +794,10 @@ class ZoteroWriter:
             url: URL of the PDF (arXiv / Unpaywall / Semantic Scholar / publisher).
             title: Display title for the attachment; also seeds the stored filename.
             timeout: HTTP timeout in seconds.
+            index_fulltext: after a NEW upload, also send the PDF's extracted text to
+                Zotero's fulltext endpoint so Zotero's full-text search finds the item.
+                Only the add path for items zotmcp itself just created sets this;
+                the result carries ``fulltext``.
 
         Returns:
             {"attachment_key": str, "created": bool, "stored": True,
@@ -750,13 +890,16 @@ class ZoteroWriter:
             f"Stored PDF attachment {attachment_key} ({len(content)} bytes) "
             f"on {item_key}"
         )
-        return {
+        out = {
             "attachment_key": attachment_key,
             "created": bool(success),
             "stored": True,
             "bytes": len(content),
             "content_type": "application/pdf",
         }
+        if index_fulltext and success:
+            out["fulltext"] = self._write_fulltext(attachment_key, content)
+        return out
 
     def _discard_empty_attachment(self, attachment_key: str) -> None:
         """Remove the attachment item THIS call created when its upload failed.

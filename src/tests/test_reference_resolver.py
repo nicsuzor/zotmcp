@@ -11,6 +11,7 @@ import respx
 
 from zotmcp.reference_resolver import (
     CITATION_ONLY_TAG,
+    NotConfirmed,
     ResolutionError,
     accept,
     classify,
@@ -213,33 +214,169 @@ def test_to_metadata_passes_structured_fields():
 # ── resolve_reference ───────────────────────────────────────────────────────
 
 
+OL = "https://openlibrary.org/api/books"
+CR = "https://api.crossref.org/works"
+
+
+def _ol(title, author, isbn="9780807043011", subtitle=None, publisher="Beacon Press"):
+    rec = {
+        "title": title,
+        "authors": [{"name": author}],
+        "publishers": [{"name": publisher}],
+        "publish_date": "1996",
+        "identifiers": {"isbn_13": [isbn]},
+    }
+    if subtitle:
+        rec["subtitle"] = subtitle
+    return httpx.Response(200, json={f"ISBN:{isbn}": rec})
+
+
 @respx.mock
-async def test_isbn_falls_back_to_open_library_when_translation_has_no_translator():
+async def test_isbn_known_only_to_open_library_creates_nothing_and_offers_the_candidate():
+    """2026-12-05: Open Library answered 9780807043011 with an unrelated title (its own
+    identifiers list claimed the ISBN). One crowd-sourced catalogue alone is not the work."""
     respx.post(f"{TS}/search").mock(
         return_value=httpx.Response(501, text="No items returned")
     )
-    respx.get("https://openlibrary.org/api/books").mock(
+    respx.get(OL).mock(return_value=_ol("Dependence", "Albert Memmi"))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
+    with pytest.raises(NotConfirmed) as e:
+        await resolve_reference("9780807043011")
+    assert [c["source"] for c in e.value.candidates] == ["openlibrary"]
+    assert e.value.candidates[0]["title"] == "Dependence"
+    assert "nothing else confirms" in str(e.value)
+
+
+@respx.mock
+async def test_isbn_two_sources_that_agree_confirm_the_work():
+    respx.post(f"{TS}/search").mock(return_value=httpx.Response(501, text="none"))
+    respx.get(OL).mock(
+        return_value=_ol(
+            "Where Is Your Body?",
+            "Mari J. Matsuda",
+            subtitle="And Other Essays on Race, Gender, and the Law",
+        )
+    )
+    respx.get(CR).mock(
         return_value=httpx.Response(
             200,
             json={
-                "ISBN:9780807043011": {
-                    "title": "Where Is Your Body?",
-                    "subtitle": "And Other Essays on Race, Gender, and the Law",
-                    "authors": [{"name": "Mari J. Matsuda"}],
-                    "publishers": [{"name": "Beacon Press"}],
-                    "publish_date": "1996",
+                "message": {
+                    "items": [
+                        {
+                            "type": "book",
+                            "title": ["Where Is Your Body?"],
+                            "author": [{"given": "Mari J.", "family": "Matsuda"}],
+                            "ISBN": ["978-0-8070-4301-1"],
+                            "issued": {"date-parts": [[1996]]},
+                            "publisher": "Beacon Press",
+                        },
+                        {  # a chapter carrying the book's ISBN is not the book
+                            "type": "book-chapter",
+                            "title": ["A chapter"],
+                            "ISBN": ["978-0-8070-4301-1"],
+                        },
+                    ]
                 }
             },
         )
     )
     ref = await resolve_reference("9780807043011")
-    assert ref.item_type == "book" and ref.sources == ["openlibrary"]
-    assert ref.verified is False and ref.tags == ["zotmcp-review/unconfirmed-source"]
-    assert (
-        ref.metadata["fields"]["publisher"] == "Beacon Press"
-        and ref.metadata["fields"]["ISBN"] == "9780807043011"
+    assert ref.verified is True and ref.item_type == "book"
+    assert ref.metadata["title"].startswith("Where Is Your Body?")
+    assert ref.metadata["fields"]["ISBN"] == "9780807043011"
+    assert any("confirmed" in n and "agree" in n for n in ref.notes)
+
+
+@respx.mock
+async def test_isbn_translation_server_and_open_library_disagree_creates_nothing():
+    respx.post(f"{TS}/search").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "itemType": "book",
+                    "title": "Where Is Your Body?",
+                    "creators": [
+                        {
+                            "firstName": "Mari",
+                            "lastName": "Matsuda",
+                            "creatorType": "author",
+                        }
+                    ],
+                    "ISBN": "9780807043011",
+                }
+            ],
+        )
     )
-    assert any("translation-server" in n for n in ref.notes)
+    respx.get(OL).mock(return_value=_ol("Dependence", "Albert Memmi"))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
+    with pytest.raises(NotConfirmed) as e:
+        await resolve_reference("9780807043011")
+    assert "disagree" in str(e.value)
+    assert {c["source"] for c in e.value.candidates} == {
+        "translation-server",
+        "openlibrary",
+    }
+
+
+@respx.mock
+async def test_isbn_translation_server_alone_is_taken():
+    respx.post(f"{TS}/search").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "itemType": "book",
+                    "title": "Some Book",
+                    "creators": [
+                        {
+                            "firstName": "A",
+                            "lastName": "Writer",
+                            "creatorType": "author",
+                        }
+                    ],
+                    "publisher": "Yale University Press",
+                }
+            ],
+        )
+    )
+    respx.get(OL).mock(return_value=httpx.Response(200, json={}))
+    respx.get(CR).mock(return_value=httpx.Response(500, text="down"))
+    ref = await resolve_reference("9780300173130")
+    assert ref.sources == ["translation-server"] and ref.verified is True
+    assert ref.metadata["fields"]["ISBN"] == "9780300173130"
+
+
+@respx.mock
+async def test_isbn_expected_title_and_author_select_the_matching_record():
+    respx.post(f"{TS}/search").mock(return_value=httpx.Response(501, text="none"))
+    respx.get(OL).mock(return_value=_ol("Where Is Your Body?", "Mari J. Matsuda"))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
+    ref = await resolve_reference(
+        "9780807043011", expect_title="Where is your body", expect_author="Matsuda"
+    )
+    assert ref.sources == ["openlibrary"] and ref.verified is True
+
+
+@respx.mock
+async def test_isbn_expected_title_that_no_source_matches_creates_nothing():
+    respx.post(f"{TS}/search").mock(return_value=httpx.Response(501, text="none"))
+    respx.get(OL).mock(return_value=_ol("Dependence", "Albert Memmi"))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
+    with pytest.raises(NotConfirmed) as e:
+        await resolve_reference(
+            "9780807043011", expect_title="Where is your body", expect_author="Matsuda"
+        )
+    assert "caller named" in str(e.value)
 
 
 @respx.mock
@@ -248,9 +385,13 @@ async def test_isbn_with_no_source_raises_with_each_sources_reason():
     respx.get("https://openlibrary.org/api/books").mock(
         return_value=httpx.Response(200, json={})
     )
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
     with pytest.raises(ResolutionError) as e:
         await resolve_reference("9780807043011")
-    assert len(e.value.notes) == 2
+    assert not isinstance(e.value, NotConfirmed)
+    assert len(e.value.notes) == 3
 
 
 @respx.mock

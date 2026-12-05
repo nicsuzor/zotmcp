@@ -273,18 +273,26 @@ def item_dois(data: dict) -> set[str]:
     return found
 
 
+_ISBN_LINE = re.compile(r"^\s*isbn(?:[- ]?1[03])?\s*[:=]?\s*(.+)$", re.IGNORECASE)
+
+
 def item_isbns(data: dict) -> set[str]:
+    """Every ISBN an existing item carries: the ISBN field and ``ISBN``/``ISBN-13``/
+    ``ISBN 978...`` lines in Extra, hyphenated or not."""
     found = set()
     for chunk in re.split(r"[\s,;]+", str(data.get("ISBN", "") or "")):
         n = normalize_isbn(chunk)
         if n:
             found.add(n)
     for line in str(data.get("extra", "") or "").splitlines():
-        if line.strip().lower().startswith("isbn:"):
-            for chunk in re.split(r"[\s,;]+", line.split(":", 1)[1]):
-                n = normalize_isbn(chunk)
-                if n:
-                    found.add(n)
+        m = _ISBN_LINE.match(line)
+        if not m:
+            continue
+        # hyphen-grouped digits ("978-0-8070-4301-1") stay one ISBN
+        for chunk in re.findall(r"[0-9][0-9\-]{8,16}[0-9Xx]", m.group(1)):
+            n = normalize_isbn(chunk)
+            if n:
+                found.add(n)
     return found
 
 
@@ -356,6 +364,8 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
             also_matches=[k for k, _, _ in ranked[1:]],
         )
 
+    review: list[str] = []
+
     # 1. DOI, 2. ISBN: identifier equality
     if in_doi:
         hits = [
@@ -380,7 +390,9 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
             if in_isbn in item_isbns(d)
         ]
         # A shared ISBN is not enough: chapters of an edited volume carry the book's
-        # ISBN. The titles must also be alike (or the incoming title absent).
+        # ISBN, and catalogues carry wrong ISBNs. The titles must also be alike (or the
+        # incoming title absent); a shared ISBN with an unlike title goes to review.
+        shared = hits
         hits = [
             h
             for h in hits
@@ -392,9 +404,10 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
         ]
         if hits:
             return _best(hits, "isbn")
+        review.extend(k for k, _, _ in shared)
 
     # 3. title + first author + year
-    hits, review = [], []
+    hits = []
     for k, d in cands:
         sim = title_similarity(in_title, d.get("title", ""))
         c_author = first_author_surname(d.get("creators"))

@@ -9,7 +9,8 @@ papered over with an invented value):
 * DOI       -> Crossref + Unpaywall + Semantic Scholar (``source_resolver``, metadata and
                OA PDF) merged with translation-server ``/search`` (full-fidelity volume,
                issue, pages, publisher, ISSN)
-* ISBN      -> translation-server ``/search``, then Open Library
+* ISBN      -> translation-server ``/search``, Open Library and Crossref, then
+               ``confirm_isbn``: the record is used only if the sources confirm the work
 * URL       -> translation-server ``/web``
 * citation  -> parsed (AGLC/OSCOLA, Bluebook, Harvard shapes), then Crossref
                bibliographic search, OpenAlex title search, Semantic Scholar title search;
@@ -34,6 +35,7 @@ from typing import Optional
 import httpx
 
 from zotmcp.matching import (
+    _is_subtitle_prefix,
     first_author_surname,
     normalize_isbn,
     normalize_title,
@@ -51,9 +53,11 @@ from zotmcp.translation import TranslationError, to_metadata, translate
 logger = logging.getLogger(__name__)
 
 CITATION_ONLY_TAG = "zotmcp-review/citation-only"
-# Open Library is crowd-sourced; on 2026-12-05 it answered Matsuda's ISBN 9780807043011
-# with an unrelated title, so a record from it alone is never reported as verified.
-UNCONFIRMED_TAG = "zotmcp-review/unconfirmed-source"
+# Open Library is crowd-sourced: on 2026-12-05 it answered ISBN 9780807043011, held in the
+# library as Matsuda's "Where Is Your Body?", with Memmi's "Dependence" (and its own
+# identifiers list claimed that ISBN). A record from one catalogue alone is therefore
+# never taken as the work (see ``confirm_isbn``).
+ISBN_TITLE_AGREE = 0.85
 ACCEPT_TITLE = 0.97
 ACCEPT_CONTAINER = 0.8
 ACCEPT_YEAR_TOLERANCE = 2
@@ -66,6 +70,23 @@ class ResolutionError(Exception):
     def __init__(self, message: str, notes: list[str] | None = None):
         super().__init__(message)
         self.notes = notes or []
+
+
+class NotConfirmed(ResolutionError):
+    """Sources answered, but none can be taken as the work asked for.
+
+    Carries the ``candidates`` (what each source said) for a human to review; the add
+    path creates nothing for it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        notes: list[str] | None = None,
+        candidates: list[dict] | None = None,
+    ):
+        super().__init__(message, notes)
+        self.candidates = candidates or []
 
 
 @dataclass
@@ -355,28 +376,182 @@ async def _openlibrary(client, isbn: str) -> dict:
     return meta
 
 
-async def _resolve_isbn(isbn_text: str, client, notes) -> Reference:
+_CROSSREF_BOOK_TYPES = ("book", "monograph", "edited-book", "reference-book")
+
+
+async def _crossref_isbn(client, isbn: str) -> dict:
+    """A Crossref book record whose own ISBN list holds ``isbn`` (chapters excluded)."""
+    r = await client.get(
+        "https://api.crossref.org/works",
+        params={"filter": f"isbn:{isbn}", "rows": 5},
+        headers={"User-Agent": f"zotmcp/1.0 (mailto:{DEFAULT_EMAIL})"},
+    )
+    r.raise_for_status()
+    for w in r.json().get("message", {}).get("items", []):
+        if w.get("type") not in _CROSSREF_BOOK_TYPES or not w.get("title"):
+            continue
+        if isbn not in {normalize_isbn(i) for i in w.get("ISBN", [])}:
+            continue
+        issued = (w.get("issued") or {}).get("date-parts") or [[None]]
+        meta: dict = {
+            "title": w["title"][0]
+            + (f": {w['subtitle'][0]}" if w.get("subtitle") else ""),
+            "creators": [
+                {
+                    "firstName": a.get("given", ""),
+                    "lastName": a.get("family", ""),
+                    "creatorType": "author",
+                }
+                if a.get("family")
+                else {"name": a.get("name", ""), "creatorType": "author"}
+                for a in (w.get("author") or w.get("editor") or [])
+                if isinstance(a, dict)
+            ],
+            "fields": {"ISBN": isbn},
+        }
+        if issued and issued[0] and issued[0][0]:
+            meta["date"] = str(issued[0][0])
+        if w.get("publisher"):
+            meta["fields"]["publisher"] = w["publisher"]
+        if w.get("DOI"):
+            meta["doi"] = w["DOI"]
+        return meta
+    raise ResolutionError(f"Crossref has no book record for ISBN {isbn}")
+
+
+def _same_work(a: dict, b: dict) -> bool:
+    """Do two records name the same work? Title alike (or one a subtitle-prefix of
+    the other) and, when both name an author, the same first-author surname."""
+    ta, tb = a.get("title", ""), b.get("title", "")
+    if title_similarity(ta, tb) < ISBN_TITLE_AGREE and not _is_subtitle_prefix(ta, tb):
+        return False
+    sa = first_author_surname(a.get("creators"))
+    sb = first_author_surname(b.get("creators"))
+    return not (sa and sb and sa != sb)
+
+
+def confirm_isbn(
+    candidates: list[dict],
+    expect_title: Optional[str] = None,
+    expect_author: Optional[str] = None,
+) -> tuple[Optional[dict], str]:
+    """Pick the record that can be taken as the work behind an ISBN, or None.
+
+    ``candidates`` are ``{"source", "item_type", "metadata"}`` from the catalogues that
+    answered. Rules (a record is never confirmed by being the only thing a crowd-sourced
+    or single catalogue says):
+
+    * the caller named the work (``expect_title``/``expect_author``): a candidate that
+      matches what was named is the work;
+    * otherwise translation-server's record is taken if no other source contradicts it
+      (alone, or agreed by the others); two sources that agree with each other confirm
+      the work when translation-server has nothing; any disagreement, or one non-
+      translation source alone, confirms nothing.
+    """
+    if expect_title or expect_author:
+        want = {
+            "title": expect_title or "",
+            "creators": _creators([expect_author]) if expect_author else [],
+        }
+        for c in candidates:
+            m = c["metadata"]
+            t_ok = not expect_title or _same_work(
+                {"title": expect_title}, {"title": m.get("title", "")}
+            )
+            a_ok = not expect_author or (
+                first_author_surname(want["creators"])
+                == first_author_surname(m.get("creators"))
+            )
+            if t_ok and a_ok:
+                return c, "matches the title/author the caller named"
+        return None, "no source's record matches the title/author the caller named"
+    ts = [c for c in candidates if c["source"] == "translation-server"]
+    others = [c for c in candidates if c["source"] != "translation-server"]
+    if ts:
+        bad = [
+            o["source"]
+            for o in others
+            if not _same_work(ts[0]["metadata"], o["metadata"])
+        ]
+        if bad:
+            return None, "translation-server and " + ", ".join(bad) + " disagree"
+        return ts[0], "translation-server" + (
+            " agreed by " + ", ".join(o["source"] for o in others) if others else ""
+        )
+    for i, a in enumerate(others):
+        for b in others[i + 1 :]:
+            if _same_work(a["metadata"], b["metadata"]):
+                rest = [o for o in others if o is not a and o is not b]
+                if all(_same_work(a["metadata"], o["metadata"]) for o in rest):
+                    return a, f"{a['source']} and {b['source']} agree"
+                return None, "sources disagree"
+    if len(others) > 1:
+        return None, "sources disagree"
+    return None, "only one catalogue answered and nothing else confirms it"
+
+
+async def _resolve_isbn(
+    isbn_text: str,
+    client,
+    notes,
+    expect_title: Optional[str] = None,
+    expect_author: Optional[str] = None,
+) -> Reference:
     isbn = normalize_isbn(isbn_text)
+    cands: list[dict] = []
     try:
         item = await translate(isbn, "search", client=client)
         t_type, meta = to_metadata(item)
         meta.setdefault("fields", {}).setdefault("ISBN", isbn)
-        return Reference(t_type, meta, sources=["translation-server"], notes=notes)
+        cands.append(
+            {"source": "translation-server", "item_type": t_type, "metadata": meta}
+        )
     except TranslationError as e:
         notes.append(f"translation-server: {e}")
-    try:
-        meta = await _openlibrary(client, isbn)
-        return Reference(
-            "book",
-            meta,
-            sources=["openlibrary"],
-            verified=False,
-            tags=[UNCONFIRMED_TAG],
-            notes=notes,
+    for name, fetch in (("openlibrary", _openlibrary), ("crossref", _crossref_isbn)):
+        try:
+            cands.append(
+                {
+                    "source": name,
+                    "item_type": "book",
+                    "metadata": await fetch(client, isbn),
+                }
+            )
+        except Exception as e:
+            notes.append(f"{name}: {e}")
+    if not cands:
+        raise ResolutionError(f"No source resolved ISBN {isbn}", notes)
+    chosen, why = confirm_isbn(cands, expect_title, expect_author)
+    if chosen is None:
+        review = [
+            {
+                "source": c["source"],
+                "title": c["metadata"].get("title"),
+                "authors": [
+                    " ".join(
+                        filter(
+                            None,
+                            [a.get("firstName"), a.get("lastName") or a.get("name")],
+                        )
+                    )
+                    for a in c["metadata"].get("creators", [])
+                ],
+                "date": c["metadata"].get("date"),
+                "publisher": (c["metadata"].get("fields") or {}).get("publisher"),
+            }
+            for c in cands
+        ]
+        raise NotConfirmed(
+            f"No source confirms the work behind ISBN {isbn}: {why}", notes, review
         )
-    except Exception as e:
-        notes.append(f"openlibrary: {e}")
-    raise ResolutionError(f"No source resolved ISBN {isbn}", notes)
+    notes.append(f"isbn {isbn} confirmed: {why}")
+    return Reference(
+        chosen["item_type"],
+        chosen["metadata"],
+        sources=[chosen["source"]],
+        verified=True,
+        notes=notes,
+    )
 
 
 async def _resolve_url(url: str, client, notes) -> Reference:
@@ -447,9 +622,17 @@ def _citation_metadata(parsed: dict) -> dict:
 
 
 async def resolve_reference(
-    identifier: str, client: Optional[httpx.AsyncClient] = None
+    identifier: str,
+    client: Optional[httpx.AsyncClient] = None,
+    expect_title: Optional[str] = None,
+    expect_author: Optional[str] = None,
 ) -> Reference:
-    """Resolve any supported reference form to a ``Reference``; raises ResolutionError."""
+    """Resolve any supported reference form to a ``Reference``.
+
+    Raises ``ResolutionError`` when no source answers and its subclass ``NotConfirmed``
+    when sources answered but none can be taken as the work (an ISBN only). The
+    ``expect_*`` arguments name the work an ISBN is meant to be (checked, not trusted).
+    """
     kind = classify(identifier)
     notes: list[str] = []
     owns = client is None
@@ -465,7 +648,7 @@ async def resolve_reference(
             )
             ref = await _resolve_doi_like(s, client, notes)
         elif kind == "isbn":
-            ref = await _resolve_isbn(s, client, notes)
+            ref = await _resolve_isbn(s, client, notes, expect_title, expect_author)
         elif kind == "url":
             ref = await _resolve_url(s, client, notes)
         else:
