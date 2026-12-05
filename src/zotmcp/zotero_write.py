@@ -46,6 +46,7 @@ ZOTERO_TIMEOUT = float(os.environ.get("ZOTMCP_ZOTERO_TIMEOUT", "90"))
 LOOKUP_ATTEMPTS = 3
 LOOKUP_BACKOFF = 2.0  # seconds, doubled each retry
 CANDIDATE_LIMIT = 50
+CANDIDATE_PAGES = 4  # up to 200 candidates per query
 
 # PDF download tuning. arXiv/Unpaywall/publisher hosts often require a UA and
 # redirect-following; a generous timeout covers large scanned PDFs.
@@ -175,13 +176,21 @@ class ZoteroWriter:
 
         found: dict[str, dict] = {}
         for kw in queries:
-            for item in (
-                self._lookup(
-                    self._zot.items, itemType="-attachment", limit=CANDIDATE_LIMIT, **kw
+            for start in range(0, CANDIDATE_PAGES * CANDIDATE_LIMIT, CANDIDATE_LIMIT):
+                page = (
+                    self._lookup(
+                        self._zot.items,
+                        itemType="-attachment",
+                        limit=CANDIDATE_LIMIT,
+                        start=start,
+                        **kw,
+                    )
+                    or []
                 )
-                or []
-            ):
-                found.setdefault(item["key"], item)
+                for item in page:
+                    found.setdefault(item["key"], item)
+                if len(page) < CANDIDATE_LIMIT:
+                    break
         return list(found.values())
 
     def match_reference(self, metadata: dict) -> tuple[MatchDecision, list[dict]]:
@@ -194,6 +203,7 @@ class ZoteroWriter:
             "doi": metadata.get("doi", ""),
             "isbn": (metadata.get("fields") or {}).get("ISBN", ""),
             "url": metadata.get("url", ""),
+            "itemType": metadata.get("itemType", ""),
         }
         return decide(incoming, candidates), candidates
 
@@ -293,7 +303,9 @@ class ZoteroWriter:
         decision: Optional[MatchDecision] = None
         candidates: list[dict] = []
         if dedupe_by == "match":
-            decision, candidates = self.match_reference(metadata)
+            decision, candidates = self.match_reference(
+                {**metadata, "itemType": item_type}
+            )
             if decision.status == "match":
                 logger.info(
                     f"Reference already in library as {decision.key} "
@@ -587,6 +599,9 @@ class ZoteroWriter:
                 data.get("itemType") == "attachment"
                 and str(data.get("linkMode", "")).startswith("imported")
                 and data.get("title") == title
+                and data.get(
+                    "md5"
+                )  # an empty shell from a failed upload is not a stored file
             ):
                 return child["key"]
         return None

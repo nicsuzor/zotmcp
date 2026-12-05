@@ -42,6 +42,7 @@ add, which is why the match rules are conjunctions, not similarities alone.
 
 from __future__ import annotations
 
+import difflib
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -56,7 +57,7 @@ YEAR_TOLERANCE = 2
 
 REVIEW_TAG = "zotmcp-review/possible-duplicate"
 
-_TITLE_PREFIXES = ("commentary", "editorial", "book review")
+_TITLE_PREFIXES = ("commentary",)  # an editorial or book review is a different work
 _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"<>]+", re.IGNORECASE)
 
 
@@ -117,20 +118,71 @@ _GENERIC_TITLES = {
 }
 
 
+_ORDINALS = {
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+    "three",
+    "seven",
+    "eight",
+    "eleven",
+    "twelve",
+}
+
+
 def _same_work_title(a: str, b: str) -> bool:
     """Guard the fuzzy title rule against near-identical titles of different works.
 
-    A one-character difference in a long title scores > 0.97, so numbered series
-    ("... Part 1" / "... Part 2") would otherwise match; and generic titles
-    ("Introduction") are shared by unrelated works. Digits must agree exactly, the
-    final word must agree, and a generic title never matches on title alone.
+    A one-character difference in a long title scores > 0.97, so series volumes
+    ("Part I" / "Part II", "One" / "Two", "A" / "B", "1" / "2") would otherwise
+    match. Titles are the same work only if they are identical after normalisation,
+    or every word that differs is a plain alphabetic word of 5+ letters that is not an
+    ordinal (a spelling variant: theorisation / theorization). Generic titles
+    ("Introduction") never match on title alone.
     """
     na, nb = normalize_title(a), normalize_title(b)
     if na in _GENERIC_TITLES or nb in _GENERIC_TITLES:
         return False
-    if re.findall(r"\d+", na) != re.findall(r"\d+", nb):
-        return False
-    return na.split()[-1:] == nb.split()[-1:] or na == nb
+    if na == nb:
+        return True
+    ta, tb = na.split(), nb.split()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+        None, ta, tb, autojunk=False
+    ).get_opcodes():
+        if tag == "equal":
+            continue
+        for tok in ta[i1:i2] + tb[j1:j2]:
+            if not (tok.isalpha() and len(tok) >= 5 and tok not in _ORDINALS):
+                return False
+    return True
+
+
+def _first_initial(creators) -> str:
+    creators = list(creators or [])
+    chosen = next(
+        (c for c in creators if c.get("creatorType", "author") == "author"), None
+    )
+    chosen = chosen or (creators[0] if creators else {})
+    first = chosen.get("firstName") or ""
+    return re.sub(r"[^a-z]", "", _fold(first).lower())[:1]
+
+
+def _initials_agree(a, b) -> bool:
+    """Same surname is not same person: when both give a first name, initials must agree."""
+    ia, ib = _first_initial(a), _first_initial(b)
+    return not ia or not ib or ia == ib
+
+
+def _type_compatible(a, b) -> bool:
+    """A chapter is not its book: bookSection only matches bookSection."""
+    return not (a and b and (a == "bookSection") != (b == "bookSection"))
 
 
 def _title_of(cands, key) -> str:
@@ -337,7 +389,11 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
         sim = title_similarity(in_title, d.get("title", ""))
         c_author = first_author_surname(d.get("creators"))
         c_year = year_of(d.get("date", ""))
-        author_eq = bool(in_author) and in_author == c_author
+        author_eq = (
+            bool(in_author)
+            and in_author == c_author
+            and _initials_agree(incoming.get("creators"), d.get("creators"))
+        )
         year_ok = (
             in_year is not None
             and c_year is not None
@@ -345,6 +401,7 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
         )
         if (
             sim >= MATCH_TITLE_THRESHOLD
+            and _type_compatible(incoming.get("itemType"), d.get("itemType"))
             and author_eq
             and year_ok
             and _same_work_title(in_title, d.get("title", ""))
@@ -363,10 +420,21 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
     if in_url:
         hits = []
         for k, d in cands:
-            if normalize_url(d.get("url", "")) == in_url:
-                sim = title_similarity(in_title, d.get("title", ""))
-                if in_title and d.get("title") and sim >= URL_TITLE_THRESHOLD:
-                    hits.append((k, sim, bool(d.get("citationKey"))))
+            if normalize_url(d.get("url", "")) != in_url:
+                continue
+            sim = title_similarity(in_title, d.get("title", ""))
+            if not (in_title and d.get("title")):
+                continue
+            # A bare host (a journal or SSRN homepage) names a document only for a
+            # website record; for anything else the URL needs a path and alike titles.
+            both_web = (
+                incoming.get("itemType") == "webpage" and d.get("itemType") == "webpage"
+            )
+            has_path = "/" in in_url.rstrip("/")
+            if (both_web and sim >= URL_TITLE_THRESHOLD) or (
+                has_path and sim >= REVIEW_TITLE_THRESHOLD
+            ):
+                hits.append((k, sim, bool(d.get("citationKey"))))
         if hits:
             return _best(hits, "url")
 

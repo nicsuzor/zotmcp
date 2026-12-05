@@ -287,6 +287,7 @@ def test_url_match_for_url_only_item():
         {
             "title": "Santa Clara Principles on Transparency",
             "url": "http://www.santaclaraprinciples.org",
+            "itemType": "webpage",
         },
         cand,
     )
@@ -453,3 +454,113 @@ def test_generic_titles_never_match_on_title_author_year(title):
         cand,
     )
     assert d.status == "review"
+
+
+# ── review round 2: more different-work matches ─────────────────────────────
+
+SM = [{"firstName": "John", "lastName": "Smith", "creatorType": "author"}]
+
+
+def _cand(title, creators=SM, date="2019", itemType="book", url=""):
+    return [
+        {
+            "key": "X",
+            "data": {
+                "itemType": itemType,
+                "title": title,
+                "creators": creators,
+                "date": date,
+                "url": url,
+            },
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        (
+            "Law of Nations Volume I The Foundations of Modern International Order",
+            "Law of Nations Volume II The Foundations of Modern International Order",
+        ),
+        (
+            "Constitutional Theory Part I The Foundations of Public Law in Society",
+            "Constitutional Theory Part II The Foundations of Public Law in Society",
+        ),
+        (
+            "Theory of Justice Part One The Foundations of Modern Society",
+            "Theory of Justice Part Two The Foundations of Modern Society",
+        ),
+        (
+            "Law of Nations Vol A The Foundations of Modern International Order",
+            "Law of Nations Vol B The Foundations of Modern International Order",
+        ),
+    ],
+)
+def test_mid_title_series_designators_do_not_match(a, b):
+    assert (
+        decide({"title": a, "creators": SM, "date": "2019"}, _cand(b)).status != "match"
+    )
+
+
+def test_spelling_variant_still_matches():
+    d = decide(
+        {
+            "title": "Digital constitutionalism: a new systematic theorisation",
+            "creators": SM,
+            "date": "2019",
+        },
+        _cand("Digital constitutionalism: a new systematic theorization"),
+    )
+    assert d.status == "match"
+
+
+def test_shared_homepage_url_never_matches():
+    cand = _cand("Law Society Journal Annual Report", url="https://example.com/")
+    d = decide(
+        {
+            "title": "Law Society Journal Editorial Board Notes",
+            "url": "https://example.com/",
+        },
+        cand,
+    )
+    assert d.status != "match"
+
+
+def test_same_surname_different_first_initial_is_not_a_match():
+    d = decide(
+        {
+            "title": "A Specific Long Title About Platforms",
+            "date": "2019",
+            "creators": [
+                {"firstName": "Karen", "lastName": "Smith", "creatorType": "author"}
+            ],
+        },
+        _cand("A Specific Long Title About Platforms"),
+    )
+    assert d.status != "match"
+
+
+def test_chapter_does_not_match_its_book():
+    d = decide(
+        {
+            "title": "A Specific Long Title About Platforms",
+            "creators": SM,
+            "date": "2019",
+            "itemType": "bookSection",
+        },
+        _cand("A Specific Long Title About Platforms", itemType="book"),
+    )
+    assert d.status != "match"
+
+
+def test_book_review_does_not_match_the_reviewed_book():
+    d = decide(
+        {
+            "title": "Book Review: A Specific Long Title About Platforms",
+            "creators": SM,
+            "date": "2019",
+        },
+        _cand("A Specific Long Title About Platforms"),
+    )
+    assert d.status != "match"

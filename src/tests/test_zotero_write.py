@@ -375,6 +375,7 @@ class TestStoredAttachment:
                     "itemType": "attachment",
                     "linkMode": "imported_file",
                     "title": "Full Text PDF",
+                    "md5": "abc123",
                 },
             }
         ]
