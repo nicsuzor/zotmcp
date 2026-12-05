@@ -277,7 +277,7 @@ async def test_tool_annotations_and_output_schema():
             else:
                 assert ann["readOnlyHint"] is False
                 assert ann["destructiveHint"] is False
-                assert ann["openWorldHint"] is False
+                assert ann["openWorldHint"] is True
                 if name == "add_tags":
                     assert ann["idempotentHint"] is True
 
