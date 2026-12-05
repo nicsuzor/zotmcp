@@ -212,7 +212,9 @@ class ZoteroWriter:
         if isbn:
             queries.append({"q": isbn, "qmode": "everything"})
             if isbn.startswith("978"):
-                queries.append({"q": isbn[3:12] + _isbn10_check(isbn[3:12]), "qmode": "everything"})
+                queries.append(
+                    {"q": isbn[3:12] + _isbn10_check(isbn[3:12]), "qmode": "everything"}
+                )
         tokens = normalize_title(metadata.get("title", "") or "").split()[:7]
         if tokens:
             queries.append({"q": " ".join(tokens)})
@@ -256,9 +258,7 @@ class ZoteroWriter:
         ``_lookup``) up to ``limit`` items; ``truncated`` says more exist.
         """
         if qmode not in (None, "titleCreatorYear", "everything"):
-            raise ZoteroWriteError(
-                "qmode must be 'titleCreatorYear' or 'everything'"
-            )
+            raise ZoteroWriteError("qmode must be 'titleCreatorYear' or 'everything'")
         if not (tag or query):
             raise ZoteroWriteError("Give a tag or a query")
         kw: dict = {}
@@ -746,7 +746,9 @@ class ZoteroWriter:
             return {"status": "empty", "error": "no extractable text (scanned PDF?)"}
         try:
             try:
-                have = self._retry_on_rate_limit(self._zot.fulltext_item, attachment_key)
+                have = self._retry_on_rate_limit(
+                    self._zot.fulltext_item, attachment_key
+                )
             except ze.ResourceNotFoundError:
                 have = None
             if isinstance(have, dict) and (have.get("content") or "").strip():

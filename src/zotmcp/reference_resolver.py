@@ -468,10 +468,16 @@ def confirm_isbn(
     ts = [c for c in candidates if c["source"] == "translation-server"]
     others = [c for c in candidates if c["source"] != "translation-server"]
     if ts:
-        bad = [o["source"] for o in others if not _same_work(ts[0]["metadata"], o["metadata"])]
+        bad = [
+            o["source"]
+            for o in others
+            if not _same_work(ts[0]["metadata"], o["metadata"])
+        ]
         if bad:
             return None, "translation-server and " + ", ".join(bad) + " disagree"
-        return ts[0], "translation-server" + (" agreed by " + ", ".join(o["source"] for o in others) if others else "")
+        return ts[0], "translation-server" + (
+            " agreed by " + ", ".join(o["source"] for o in others) if others else ""
+        )
     for i, a in enumerate(others):
         for b in others[i + 1 :]:
             if _same_work(a["metadata"], b["metadata"]):
@@ -497,13 +503,19 @@ async def _resolve_isbn(
         item = await translate(isbn, "search", client=client)
         t_type, meta = to_metadata(item)
         meta.setdefault("fields", {}).setdefault("ISBN", isbn)
-        cands.append({"source": "translation-server", "item_type": t_type, "metadata": meta})
+        cands.append(
+            {"source": "translation-server", "item_type": t_type, "metadata": meta}
+        )
     except TranslationError as e:
         notes.append(f"translation-server: {e}")
     for name, fetch in (("openlibrary", _openlibrary), ("crossref", _crossref_isbn)):
         try:
             cands.append(
-                {"source": name, "item_type": "book", "metadata": await fetch(client, isbn)}
+                {
+                    "source": name,
+                    "item_type": "book",
+                    "metadata": await fetch(client, isbn),
+                }
             )
         except Exception as e:
             notes.append(f"{name}: {e}")
@@ -516,7 +528,12 @@ async def _resolve_isbn(
                 "source": c["source"],
                 "title": c["metadata"].get("title"),
                 "authors": [
-                    " ".join(filter(None, [a.get("firstName"), a.get("lastName") or a.get("name")]))
+                    " ".join(
+                        filter(
+                            None,
+                            [a.get("firstName"), a.get("lastName") or a.get("name")],
+                        )
+                    )
                     for a in c["metadata"].get("creators", [])
                 ],
                 "date": c["metadata"].get("date"),

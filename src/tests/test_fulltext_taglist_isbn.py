@@ -175,7 +175,9 @@ async def test_resolve_and_create_indexes_only_a_pdf_stored_for_a_new_item():
         patch.object(zm, "_get_writer", return_value=writer),
     ):
         out = await zm.resolve_and_create.fn(identifier="10.1/x")
-    assert writer.add_stored_attachment_from_url.call_args.kwargs["index_fulltext"] is True
+    assert (
+        writer.add_stored_attachment_from_url.call_args.kwargs["index_fulltext"] is True
+    )
     assert out["fulltext"]["status"] == "indexed" and out["pdf_attachment"] == "stored"
 
     # an item that was already in the library gets no attachment, so no full text
@@ -199,7 +201,11 @@ async def test_resolve_and_create_indexes_only_a_pdf_stored_for_a_new_item():
 
 def _items(n, start=0):
     return [
-        {"key": f"K{i:03d}", "version": 1, "data": {"title": f"T{i}", "tags": [{"tag": "batch"}]}}
+        {
+            "key": f"K{i:03d}",
+            "version": 1,
+            "data": {"title": f"T{i}", "tags": [{"tag": "batch"}]},
+        }
         for i in range(start, start + n)
     ]
 

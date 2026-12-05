@@ -239,7 +239,9 @@ async def test_isbn_known_only_to_open_library_creates_nothing_and_offers_the_ca
         return_value=httpx.Response(501, text="No items returned")
     )
     respx.get(OL).mock(return_value=_ol("Dependence", "Albert Memmi"))
-    respx.get(CR).mock(return_value=httpx.Response(200, json={"message": {"items": []}}))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
     with pytest.raises(NotConfirmed) as e:
         await resolve_reference("9780807043011")
     assert [c["source"] for c in e.value.candidates] == ["openlibrary"]
@@ -298,7 +300,11 @@ async def test_isbn_translation_server_and_open_library_disagree_creates_nothing
                     "itemType": "book",
                     "title": "Where Is Your Body?",
                     "creators": [
-                        {"firstName": "Mari", "lastName": "Matsuda", "creatorType": "author"}
+                        {
+                            "firstName": "Mari",
+                            "lastName": "Matsuda",
+                            "creatorType": "author",
+                        }
                     ],
                     "ISBN": "9780807043011",
                 }
@@ -306,11 +312,16 @@ async def test_isbn_translation_server_and_open_library_disagree_creates_nothing
         )
     )
     respx.get(OL).mock(return_value=_ol("Dependence", "Albert Memmi"))
-    respx.get(CR).mock(return_value=httpx.Response(200, json={"message": {"items": []}}))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
     with pytest.raises(NotConfirmed) as e:
         await resolve_reference("9780807043011")
     assert "disagree" in str(e.value)
-    assert {c["source"] for c in e.value.candidates} == {"translation-server", "openlibrary"}
+    assert {c["source"] for c in e.value.candidates} == {
+        "translation-server",
+        "openlibrary",
+    }
 
 
 @respx.mock
@@ -323,7 +334,11 @@ async def test_isbn_translation_server_alone_is_taken():
                     "itemType": "book",
                     "title": "Some Book",
                     "creators": [
-                        {"firstName": "A", "lastName": "Writer", "creatorType": "author"}
+                        {
+                            "firstName": "A",
+                            "lastName": "Writer",
+                            "creatorType": "author",
+                        }
                     ],
                     "publisher": "Yale University Press",
                 }
@@ -340,10 +355,10 @@ async def test_isbn_translation_server_alone_is_taken():
 @respx.mock
 async def test_isbn_expected_title_and_author_select_the_matching_record():
     respx.post(f"{TS}/search").mock(return_value=httpx.Response(501, text="none"))
-    respx.get(OL).mock(
-        return_value=_ol("Where Is Your Body?", "Mari J. Matsuda")
+    respx.get(OL).mock(return_value=_ol("Where Is Your Body?", "Mari J. Matsuda"))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
     )
-    respx.get(CR).mock(return_value=httpx.Response(200, json={"message": {"items": []}}))
     ref = await resolve_reference(
         "9780807043011", expect_title="Where is your body", expect_author="Matsuda"
     )
@@ -354,7 +369,9 @@ async def test_isbn_expected_title_and_author_select_the_matching_record():
 async def test_isbn_expected_title_that_no_source_matches_creates_nothing():
     respx.post(f"{TS}/search").mock(return_value=httpx.Response(501, text="none"))
     respx.get(OL).mock(return_value=_ol("Dependence", "Albert Memmi"))
-    respx.get(CR).mock(return_value=httpx.Response(200, json={"message": {"items": []}}))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
     with pytest.raises(NotConfirmed) as e:
         await resolve_reference(
             "9780807043011", expect_title="Where is your body", expect_author="Matsuda"
@@ -368,7 +385,9 @@ async def test_isbn_with_no_source_raises_with_each_sources_reason():
     respx.get("https://openlibrary.org/api/books").mock(
         return_value=httpx.Response(200, json={})
     )
-    respx.get(CR).mock(return_value=httpx.Response(200, json={"message": {"items": []}}))
+    respx.get(CR).mock(
+        return_value=httpx.Response(200, json={"message": {"items": []}})
+    )
     with pytest.raises(ResolutionError) as e:
         await resolve_reference("9780807043011")
     assert not isinstance(e.value, NotConfirmed)
