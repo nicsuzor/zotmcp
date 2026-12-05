@@ -13,7 +13,7 @@ MCP server for semantic search and literature review across a shared Zotero acad
 ## Available Tools
 
 ### Zotero Library Search Tools
-1. **`search`** - Semantic search across YOUR Zotero library (primary tool)
+1. **`search`** - Semantic, fuzzy, or hybrid search across YOUR Zotero library (primary tool; supports `citation_keys` to restrict results to a bibliography allowlist)
 2. **`get_item`** - Retrieve full text and metadata by Zotero key
 3. **`get_similar_items`** - Find works similar to a given item
 4. **`get_collection_info`** - Library statistics and metadata
@@ -32,7 +32,7 @@ To opt into heavy fields per result, pass `fields=[...]`. Accepted values: `"abs
 
 For the full record on a specific paper, call `get_paper_details(paper_id)`. For the full reference list of a specific paper, call `get_referenced_works(paper_id)`.
 
-## Setup 
+## Setup
 
 ### If you have docker AND gcloud installed already
 
@@ -43,9 +43,9 @@ For the full record on a specific paper, call `get_paper_details(paper_id)`. For
       "zotmcp": {"type": "stdio","command": "docker","args": ["run","--rm","-v","/home/$USER/.config/gcloud:/root/.config/gcloud:ro","-i","us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:latest"]}
   ```
 
-### Normal setup 
+### Normal setup
 
-1. **Get access**: 
+1. **Get access**:
 
     First, contact Nic with your Google email.
 
@@ -53,7 +53,7 @@ For the full record on a specific paper, call `get_paper_details(paper_id)`. For
     ```bash
     gcloud auth application-default login
     ```
-    
+
 2. **Install [uv](https://docs.astral.sh/uv/)**:
     Windows:
     ```
@@ -64,7 +64,7 @@ For the full record on a specific paper, call `get_paper_details(paper_id)`. For
     ```bash
     curl -LsSf https://astral.sh/uv/install.sh | sh
     ```
-    
+
 3. **Restart terminal** (required for PATH changes)
 
 4. **Download vectors** (~8GB):

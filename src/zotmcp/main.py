@@ -381,6 +381,7 @@ async def search(
     semantic_weight: float = 0.6,
     exclude_corrupted: bool = True,
     include_excerpt: bool = False,
+    citation_keys: Optional[list[str]] = None,
 ) -> SearchOutput:
     """Search the Zotero library with semantic, fuzzy, or hybrid search.
 
@@ -405,6 +406,11 @@ async def search(
             Off by default — excerpts are ~2-4 KB each and most callers (dedupe,
             library lookup) only need identifiers + scores. Use get_item() to fetch
             full text for a specific result.
+        citation_keys: Optional list of BetterBibTeX citation keys to restrict
+            search results to (e.g., ["smith2020machine", "doe2021privacy"]).
+            When provided, only items matching these citation keys are returned
+            across hybrid, semantic, and metadata modes. An empty list returns
+            no results.
 
     Returns:
         Dictionary with search results including citations, excerpts, and relevance scores
@@ -413,6 +419,7 @@ async def search(
         search("machine learning ethics")  # Hybrid search
         search("privacy", author="Smith", date_from=2020)  # With filters
         search("AI", search_mode="semantic")  # Pure semantic search
+        search("platform governance", citation_keys=["suzor2019lawless"])  # Scoped to bibliography
     """
     # Check if ChromaDB is ready
     if error_response := _check_chromadb_ready():
@@ -444,6 +451,7 @@ async def search(
             fuzzy_threshold=fuzzy_threshold,
             semantic_weight=semantic_weight,
             exclude_corrupted=exclude_corrupted,
+            citation_keys=citation_keys,
         )
 
         formatted_results = [
