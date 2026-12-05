@@ -359,3 +359,97 @@ def test_same_title_same_author_five_years_apart_is_review_not_match():
         BASE_LIBRARY,
     )
     assert d.status == "review"
+
+
+# ── review findings on PR 27: false matches the first rule set allowed ──────
+
+
+def test_shared_isbn_of_a_different_chapter_is_not_a_match():
+    cand = [
+        {
+            "key": "C1",
+            "data": {
+                "itemType": "bookSection",
+                "title": "Chapter One",
+                "ISBN": "9780198807346",
+            },
+        }
+    ]
+    d = decide({"title": "Chapter Two", "isbn": "9780198807346"}, cand)
+    assert d.status != "match"
+
+
+def test_url_query_string_distinguishes_documents():
+    cand = [
+        {
+            "key": "S1",
+            "data": {
+                "itemType": "journalArticle",
+                "title": "Alpha",
+                "url": "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=1",
+            },
+        }
+    ]
+    d = decide(
+        {
+            "title": "Alpha",
+            "url": "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2",
+        },
+        cand,
+    )
+    assert d.status != "match"
+
+
+def test_url_alone_never_matches_without_titles():
+    cand = [
+        {
+            "key": "S1",
+            "data": {"itemType": "webpage", "title": "", "url": "https://x.org/a"},
+        }
+    ]
+    assert decide({"title": "", "url": "https://x.org/a"}, cand).status != "match"
+
+
+def test_numbered_series_titles_do_not_match():
+    a = {
+        "key": "P1",
+        "data": {
+            "itemType": "report",
+            "title": "Regulating platform power in Australia: Part 1",
+            "creators": [{"lastName": "Smith", "creatorType": "author"}],
+            "date": "2019",
+        },
+    }
+    d = decide(
+        {
+            "title": "Regulating platform power in Australia: Part 2",
+            "creators": [{"lastName": "Smith", "creatorType": "author"}],
+            "date": "2019",
+        },
+        [a],
+    )
+    assert d.status != "match"
+
+
+@pytest.mark.parametrize("title", ["Introduction", "Editorial", "Preface", "Foreword"])
+def test_generic_titles_never_match_on_title_author_year(title):
+    cand = [
+        {
+            "key": "G1",
+            "data": {
+                "itemType": "journalArticle",
+                "title": title,
+                "creators": [{"lastName": "Smith", "creatorType": "author"}],
+                "date": "2018",
+            },
+        }
+    ]
+    d = decide(
+        {
+            "title": title,
+            "creators": [{"lastName": "Smith", "creatorType": "author"}],
+            "date": "2019",
+        },
+        cand,
+    )
+    assert d.status == "review"

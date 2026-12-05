@@ -97,6 +97,9 @@ class ZoteroWriter:
             raise ValueError("ZOTERO_LIBRARY_ID environment variable is required")
         library_type = os.environ.get("ZOTERO_LIBRARY_TYPE", "group")
         self._zot = zotero.Zotero(library_id, library_type, api_key)
+        # pyzotero passes its module-level `timeout` explicitly on every GET, which
+        # overrides the client's own; set both.
+        zotero.timeout = ZOTERO_TIMEOUT
         self._zot.client.timeout = httpx.Timeout(ZOTERO_TIMEOUT)
 
     def _retry_on_rate_limit(self, fn, *args, **kwargs):
@@ -283,6 +286,10 @@ class ZoteroWriter:
             {"item_key", "created", "existing_key", "matched_by", "match", "item"...}
             ``item`` is the record read back from the API after creation.
         """
+        if dedupe_by == "match" and not (metadata.get("title") or metadata.get("doi")):
+            raise ZoteroWriteError(
+                "Cannot run the duplicate check without a title or DOI"
+            )
         decision: Optional[MatchDecision] = None
         candidates: list[dict] = []
         if dedupe_by == "match":

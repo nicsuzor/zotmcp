@@ -145,6 +145,27 @@ class TestTimeoutSafeDedupe:
     def test_client_timeout_is_extended(self):
         writer, z = _make_writer()
         assert z.client.timeout.read >= 60
+        import pyzotero.zotero as pz
+
+        # pyzotero passes this module value explicitly on every GET
+        assert pz.timeout >= 60
+
+    def test_lookup_failure_on_a_later_query_still_never_creates(self):
+        writer, z = _make_writer()
+        _created(z)
+        z.items.side_effect = [[], httpx.ConnectError("down")]
+        with pytest.raises(httpx.ConnectError):
+            writer.create_item(
+                "journalArticle",
+                {"title": "A New Paper", "creators": GORWA, "date": "2024"},
+            )
+        z.create_items.assert_not_called()
+
+    def test_no_title_and_no_doi_cannot_pass_the_duplicate_check(self):
+        writer, z = _make_writer()
+        with pytest.raises(ZoteroWriteError):
+            writer.create_item("journalArticle", {"creators": GORWA})
+        z.create_items.assert_not_called()
 
 
 # ── f4: read-back and native citationKey ────────────────────────────────────

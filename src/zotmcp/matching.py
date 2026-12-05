@@ -96,6 +96,47 @@ def _is_subtitle_prefix(a: str, b: str) -> bool:
     return len(short) >= 2 and long_[: len(short)] == short
 
 
+_GENERIC_TITLES = {
+    "introduction",
+    "editorial",
+    "preface",
+    "foreword",
+    "afterword",
+    "conclusion",
+    "commentary",
+    "review",
+    "book review",
+    "acknowledgements",
+    "contents",
+    "index",
+    "abstract",
+    "overview",
+    "epilogue",
+    "prologue",
+    "symposium",
+}
+
+
+def _same_work_title(a: str, b: str) -> bool:
+    """Guard the fuzzy title rule against near-identical titles of different works.
+
+    A one-character difference in a long title scores > 0.97, so numbered series
+    ("... Part 1" / "... Part 2") would otherwise match; and generic titles
+    ("Introduction") are shared by unrelated works. Digits must agree exactly, the
+    final word must agree, and a generic title never matches on title alone.
+    """
+    na, nb = normalize_title(a), normalize_title(b)
+    if na in _GENERIC_TITLES or nb in _GENERIC_TITLES:
+        return False
+    if re.findall(r"\d+", na) != re.findall(r"\d+", nb):
+        return False
+    return na.split()[-1:] == nb.split()[-1:] or na == nb
+
+
+def _title_of(cands, key) -> str:
+    return next((d.get("title", "") for k, d in cands if k == key), "")
+
+
 def normalize_doi(doi: str) -> str:
     doi = (doi or "").strip()
     for prefix in (
@@ -127,7 +168,9 @@ def normalize_url(url: str) -> str:
     u = (url or "").strip().lower()
     u = re.sub(r"^https?://", "", u)
     u = re.sub(r"^(www|classic)\.", "", u)
-    u = u.split("#", 1)[0].split("?", 1)[0]
+    u = u.split("#", 1)[
+        0
+    ]  # the query string is kept: ?abstract_id=N names the document
     return u.rstrip("/")
 
 
@@ -274,6 +317,17 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
             for k, d in cands
             if in_isbn in item_isbns(d)
         ]
+        # A shared ISBN is not enough: chapters of an edited volume carry the book's
+        # ISBN. The titles must also be alike (or the incoming title absent).
+        hits = [
+            h
+            for h in hits
+            if not in_title
+            or (
+                h[1] >= REVIEW_TITLE_THRESHOLD
+                and _same_work_title(in_title, _title_of(cands, h[0]))
+            )
+        ]
         if hits:
             return _best(hits, "isbn")
 
@@ -289,7 +343,12 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
             and c_year is not None
             and abs(in_year - c_year) <= YEAR_TOLERANCE
         )
-        if sim >= MATCH_TITLE_THRESHOLD and author_eq and year_ok:
+        if (
+            sim >= MATCH_TITLE_THRESHOLD
+            and author_eq
+            and year_ok
+            and _same_work_title(in_title, d.get("title", ""))
+        ):
             hits.append((k, sim, bool(d.get("citationKey"))))
         elif sim >= MATCH_TITLE_THRESHOLD:
             review.append(k)  # same title, author/year disagree or are missing
@@ -306,7 +365,7 @@ def decide(incoming: dict, candidates: Iterable[dict]) -> MatchDecision:
         for k, d in cands:
             if normalize_url(d.get("url", "")) == in_url:
                 sim = title_similarity(in_title, d.get("title", ""))
-                if not in_title or not d.get("title") or sim >= URL_TITLE_THRESHOLD:
+                if in_title and d.get("title") and sim >= URL_TITLE_THRESHOLD:
                     hits.append((k, sim, bool(d.get("citationKey"))))
         if hits:
             return _best(hits, "url")

@@ -1142,7 +1142,7 @@ async def create_item(
         loop = asyncio.get_event_loop()
         writer = await loop.run_in_executor(None, _get_writer)
     except ValueError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
     metadata: dict = {"title": title, "creators": creators}
     if year:
@@ -1184,7 +1184,7 @@ async def create_item(
             ),
         )
     except Exception as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -1206,13 +1206,13 @@ async def get_item_live(item_key: str) -> GetItemLiveOutput:
     try:
         writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
     except ValueError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
     try:
         return await asyncio.get_event_loop().run_in_executor(
             None, lambda: writer.read_item(item_key)
         )
     except Exception as e:
-        return {"error": str(e), "item_key": item_key}
+        raise ToolError(f"{e} (item_key={item_key})") from e
 
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
