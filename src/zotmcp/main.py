@@ -234,13 +234,13 @@ WRITE_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
     idempotentHint=False,
-    openWorldHint=False,
+    openWorldHint=True,
 )
 WRITE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
     idempotentHint=True,
-    openWorldHint=False,
+    openWorldHint=True,
 )
 
 
