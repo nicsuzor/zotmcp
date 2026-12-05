@@ -312,3 +312,7 @@ class ResolveAndCreateOutput(BaseModel):
     citation_key: Optional[str] = None
     item: Optional[dict] = None
     review_keys: Optional[list[str]] = None
+    sources: Optional[list[str]] = None
+    verified: Optional[bool] = None
+    notes: Optional[list[str]] = None
+    pdf_attachment_error: Optional[str] = None

@@ -1,0 +1,475 @@
+"""Resolve a reference to a library-ready record from several sources.
+
+Accepted inputs (``classify``): arXiv id, DOI, ISBN, URL, or a free-text citation.
+
+Sources, in order, per input kind (a source that fails is skipped and recorded, never
+papered over with an invented value):
+
+* arXiv id  -> arXiv API (``source_resolver``)
+* DOI       -> Crossref + Unpaywall + Semantic Scholar (``source_resolver``, metadata and
+               OA PDF) merged with translation-server ``/search`` (full-fidelity volume,
+               issue, pages, publisher, ISSN)
+* ISBN      -> translation-server ``/search``, then Open Library
+* URL       -> translation-server ``/web``
+* citation  -> parsed (AGLC/OSCOLA, Bluebook, Harvard shapes), then Crossref
+               bibliographic search, OpenAlex title search, Semantic Scholar title search;
+               a hit is accepted only if title, first author, year AND (when both sides
+               have one) journal/container agree; if no source confirms it, the record
+               is built from the citation itself and tagged
+               ``zotmcp-review/citation-only`` so a human knows it was not verified.
+
+The container check matters: Crossref answers the citation of the 2018 Sydney Law
+Review article "The Liability of Australian Online Intermediaries" with the same-titled
+2020 Oxford Handbook chapter. Title and first author agree and the year is two apart;
+only the container separates them.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Optional
+
+import httpx
+
+from zotmcp.matching import (
+    first_author_surname,
+    normalize_isbn,
+    normalize_title,
+    title_similarity,
+    year_of,
+)
+from zotmcp.source_resolver import (
+    ARXIV_PATTERN,
+    DEFAULT_EMAIL,
+    PaperInfo,
+    resolve_paper,
+)
+from zotmcp.translation import TranslationError, to_metadata, translate
+
+logger = logging.getLogger(__name__)
+
+CITATION_ONLY_TAG = "zotmcp-review/citation-only"
+# Open Library is crowd-sourced; on 2026-12-05 it answered Matsuda's ISBN 9780807043011
+# with an unrelated title, so a record from it alone is never reported as verified.
+UNCONFIRMED_TAG = "zotmcp-review/unconfirmed-source"
+ACCEPT_TITLE = 0.97
+ACCEPT_CONTAINER = 0.8
+ACCEPT_YEAR_TOLERANCE = 2
+HTTP_TIMEOUT = 30.0
+
+
+class ResolutionError(Exception):
+    """No source could produce a record. Carries what each source said."""
+
+    def __init__(self, message: str, notes: list[str] | None = None):
+        super().__init__(message)
+        self.notes = notes or []
+
+
+@dataclass
+class Reference:
+    """A resolved reference, ready for ``ZoteroWriter.create_item``."""
+
+    item_type: str
+    metadata: dict
+    pdf_url: Optional[str] = None
+    pdf_source: Optional[str] = None
+    sources: list[str] = field(default_factory=list)
+    verified: bool = True
+    tags: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+# ── classification ───────────────────────────────────────────────────────────
+
+
+def classify(identifier: str) -> str:
+    s = (identifier or "").strip()
+    if ARXIV_PATTERN.match(s):
+        return "arxiv"
+    if re.match(
+        r"^(doi:|https?://(dx\.)?doi\.org/)?10\.\d{4,9}/\S+$", s, re.IGNORECASE
+    ):
+        return "doi"
+    if re.fullmatch(
+        r"(?:isbn[:\s]*)?[0-9][0-9\- ]{8,15}[0-9Xx]", s, re.IGNORECASE
+    ) and normalize_isbn(s):
+        return "isbn"
+    if re.match(r"^https?://\S+$", s):
+        return "url"
+    return "citation"
+
+
+# ── citation parsing ─────────────────────────────────────────────────────────
+
+_AGLC = re.compile(
+    r"^(?P<authors>.+?),\s*[‘'“\"](?P<title>.+?)[’'”\"],?\s*\((?P<year>\d{4})\)\s*"
+    r"(?P<volume>\d+)?(?:\((?P<issue>\d+)\))?\s*(?P<container>[A-Za-z][^\d]*?)\s+"
+    r"(?P<pages>\d+(?:\s*[-–]\s*\d+)?)\.?$"
+)
+_BLUEBOOK = re.compile(
+    r"^(?P<authors>[^,]+?),\s*(?P<title>.+?),\s*(?P<volume>\d+)\s+(?P<container>[A-Za-z][^\d]*?)\s+"
+    r"(?P<pages>\d+(?:\s*[-–]\s*\d+)?)\s*\([^)]*?(?P<year>\d{4})\)\.?$"
+)
+_HARVARD = re.compile(
+    r"^(?P<authors>.+?)\s*\((?P<year>\d{4})\)\.?,?\s*(?P<title>[^.]+?)[.,]\s*(?P<container>[^,\d]+?),?\s*"
+    r"(?P<volume>\d+)(?:\((?P<issue>\d+)\))?[,:]?\s*(?P<pages>\d+(?:\s*[-–]\s*\d+)?)\.?$"
+)
+
+
+def _split_authors(text: str) -> list[str]:
+    parts = re.split(r"\s+(?:and|&)\s+|;|,\s*", text.strip())
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def parse_citation(text: str) -> dict:
+    """Parse an AGLC/OSCOLA, Bluebook or Harvard-style journal citation.
+
+    Returns {authors, title, year, container, volume, issue, pages} (missing parts are
+    omitted) or {} if the text does not look like a journal-article citation.
+    """
+    t = " ".join((text or "").split())
+    for pattern in (_AGLC, _BLUEBOOK, _HARVARD):
+        m = pattern.match(t)
+        if m:
+            d = {k: v.strip() for k, v in m.groupdict().items() if v and v.strip()}
+            d["authors"] = _split_authors(d.get("authors", ""))
+            if "pages" in d:
+                d["pages"] = re.sub(r"\s*[-–]\s*", "-", d["pages"])
+            if "container" in d:
+                d["container"] = d["container"].strip(" ,")
+            return d
+    return {}
+
+
+def _creators(names: list[str]) -> list[dict]:
+    out = []
+    for name in names:
+        parts = name.strip().rsplit(" ", 1)
+        if len(parts) == 2:
+            out.append(
+                {"firstName": parts[0], "lastName": parts[1], "creatorType": "author"}
+            )
+        elif name.strip():
+            out.append({"name": name.strip(), "creatorType": "author"})
+    return out
+
+
+# ── candidate acceptance ─────────────────────────────────────────────────────
+
+
+def accept(candidate: dict, parsed: dict) -> tuple[bool, str]:
+    """Is ``candidate`` ({title, authors, year, container, doi}) the cited work?"""
+    sim = title_similarity(parsed.get("title", ""), candidate.get("title", ""))
+    if sim < ACCEPT_TITLE:
+        return False, f"title similarity {sim:.2f}"
+    want = first_author_surname(_creators(parsed.get("authors", [])))
+    got = first_author_surname(_creators(candidate.get("authors", [])))
+    if want and got != want:
+        return False, f"first author {got!r} != {want!r}"
+    py, cy = year_of(parsed.get("year", "")), year_of(str(candidate.get("year") or ""))
+    if py and cy and abs(py - cy) > ACCEPT_YEAR_TOLERANCE:
+        return False, f"year {cy} vs {py}"
+    pc, cc = parsed.get("container", ""), candidate.get("container", "")
+    if pc and cc:
+        csim = title_similarity(pc, cc)
+        if csim < ACCEPT_CONTAINER:
+            return False, f"container {cc!r} vs {pc!r}"
+    return True, "ok"
+
+
+# ── search sources (each returns [] and a note on failure) ───────────────────
+
+
+async def _crossref(client, parsed) -> tuple[list[dict], str]:
+    q = " ".join(
+        [" ".join(parsed.get("authors", [])), parsed["title"], parsed.get("year", "")]
+    )
+    try:
+        r = await client.get(
+            "https://api.crossref.org/works",
+            params={"query.bibliographic": q, "rows": 5},
+            headers={"User-Agent": f"zotmcp/1.0 (mailto:{DEFAULT_EMAIL})"},
+        )
+        r.raise_for_status()
+        items = r.json().get("message", {}).get("items", [])
+    except Exception as e:
+        return [], f"crossref failed: {e!r}"
+    out = []
+    for w in items:
+        issued = (w.get("issued") or {}).get("date-parts") or [[None]]
+        out.append(
+            {
+                "title": (w.get("title") or [""])[0],
+                "authors": [
+                    f"{a.get('given', '')} {a.get('family', '')}".strip()
+                    for a in w.get("author", [])
+                    if isinstance(a, dict)
+                ],
+                "year": issued[0][0] if issued and issued[0] else None,
+                "container": (w.get("container-title") or [""])[0],
+                "doi": w.get("DOI"),
+                "source": "crossref",
+            }
+        )
+    return out, "crossref ok"
+
+
+async def _openalex(client, parsed) -> tuple[list[dict], str]:
+    try:
+        r = await client.get(
+            "https://api.openalex.org/works",
+            params={
+                "filter": f"title.search:{normalize_title(parsed['title'])}",
+                "per-page": 5,
+            },
+        )
+        r.raise_for_status()
+        results = r.json().get("results", [])
+    except Exception as e:
+        return [], f"openalex failed: {e!r}"
+    out = []
+    for w in results:
+        src = ((w.get("primary_location") or {}).get("source") or {}).get(
+            "display_name"
+        ) or ""
+        doi = (w.get("doi") or "").replace("https://doi.org/", "") or None
+        out.append(
+            {
+                "title": w.get("title") or "",
+                "authors": [
+                    (a.get("author") or {}).get("display_name", "")
+                    for a in w.get("authorships", [])
+                ],
+                "year": w.get("publication_year"),
+                "container": src,
+                "doi": doi,
+                "source": "openalex",
+            }
+        )
+    return out, "openalex ok"
+
+
+async def _semantic_scholar(client, parsed) -> tuple[list[dict], str]:
+    try:
+        r = await client.get(
+            "https://api.semanticscholar.org/graph/v1/paper/search",
+            params={
+                "query": parsed["title"],
+                "limit": 5,
+                "fields": "title,year,authors,venue,externalIds",
+            },
+        )
+        r.raise_for_status()
+        data = r.json().get("data", [])
+    except Exception as e:
+        return [], f"semantic_scholar failed: {e!r}"
+    out = [
+        {
+            "title": p.get("title") or "",
+            "authors": [a.get("name", "") for a in p.get("authors", [])],
+            "year": p.get("year"),
+            "container": p.get("venue") or "",
+            "doi": (p.get("externalIds") or {}).get("DOI"),
+            "source": "semantic_scholar",
+        }
+        for p in data
+    ]
+    return out, "semantic_scholar ok"
+
+
+# ── per-kind resolution ──────────────────────────────────────────────────────
+
+
+def _from_paper(paper: PaperInfo) -> dict:
+    meta: dict = {"title": paper.title, "creators": _creators(paper.authors)}
+    if paper.year:
+        meta["date"] = str(paper.year)
+    if paper.doi:
+        meta["doi"] = paper.doi
+    if paper.abstract:
+        meta["abstractNote"] = paper.abstract
+    if paper.extra:
+        meta["extra"] = paper.extra
+    return meta
+
+
+async def _resolve_doi_like(doi_or_arxiv: str, client, notes) -> Reference:
+    paper = await resolve_paper(doi_or_arxiv, client=client)
+    ref = Reference(
+        item_type=paper.item_type,
+        metadata=_from_paper(paper),
+        pdf_url=paper.pdf_url,
+        pdf_source=paper.pdf_source,
+        sources=["arxiv" if paper.arxiv_id else "crossref+unpaywall"],
+    )
+    if paper.arxiv_id:
+        return ref
+    try:
+        item = await translate(paper.doi or doi_or_arxiv, "search", client=client)
+        t_type, t_meta = to_metadata(item)
+        # translation-server wins on bibliographic fields; the OA PDF stays from Unpaywall/S2
+        merged = {**ref.metadata, **{k: v for k, v in t_meta.items() if v}}
+        if not t_meta.get("creators"):
+            merged["creators"] = ref.metadata.get("creators", [])
+        merged["doi"] = ref.metadata.get("doi") or t_meta.get("doi")
+        ref.metadata, ref.item_type = merged, t_type
+        ref.sources.append("translation-server")
+    except TranslationError as e:
+        notes.append(f"translation-server: {e}")
+    if normalize_title(ref.metadata.get("title", "")) in (
+        "",
+        normalize_title(doi_or_arxiv),
+    ):
+        raise ResolutionError(f"No source resolved DOI {doi_or_arxiv!r}", notes)
+    return ref
+
+
+async def _openlibrary(client, isbn: str) -> dict:
+    r = await client.get(
+        "https://openlibrary.org/api/books",
+        params={"bibkeys": f"ISBN:{isbn}", "format": "json", "jscmd": "data"},
+    )
+    r.raise_for_status()
+    rec = (r.json() or {}).get(f"ISBN:{isbn}")
+    if not rec or not rec.get("title"):
+        raise ResolutionError(f"Open Library has no record for ISBN {isbn}")
+    title = rec["title"] + (f": {rec['subtitle']}" if rec.get("subtitle") else "")
+    meta: dict = {
+        "title": title,
+        "creators": _creators([a.get("name", "") for a in rec.get("authors", [])]),
+        "fields": {"ISBN": isbn},
+    }
+    if rec.get("publish_date"):
+        meta["date"] = rec["publish_date"]
+    if rec.get("publishers"):
+        meta["fields"]["publisher"] = rec["publishers"][0].get("name", "")
+    if rec.get("publish_places"):
+        meta["fields"]["place"] = rec["publish_places"][0].get("name", "")
+    if rec.get("number_of_pages"):
+        meta["fields"]["numPages"] = str(rec["number_of_pages"])
+    return meta
+
+
+async def _resolve_isbn(isbn_text: str, client, notes) -> Reference:
+    isbn = normalize_isbn(isbn_text)
+    try:
+        item = await translate(isbn, "search", client=client)
+        t_type, meta = to_metadata(item)
+        meta.setdefault("fields", {}).setdefault("ISBN", isbn)
+        return Reference(t_type, meta, sources=["translation-server"], notes=notes)
+    except TranslationError as e:
+        notes.append(f"translation-server: {e}")
+    try:
+        meta = await _openlibrary(client, isbn)
+        return Reference(
+            "book",
+            meta,
+            sources=["openlibrary"],
+            verified=False,
+            tags=[UNCONFIRMED_TAG],
+            notes=notes,
+        )
+    except Exception as e:
+        notes.append(f"openlibrary: {e}")
+    raise ResolutionError(f"No source resolved ISBN {isbn}", notes)
+
+
+async def _resolve_url(url: str, client, notes) -> Reference:
+    try:
+        item = await translate(url, "web", client=client)
+    except TranslationError as e:
+        notes.append(f"translation-server: {e}")
+        raise ResolutionError(f"translation-server could not read {url}", notes) from e
+    t_type, meta = to_metadata(item)
+    return Reference(t_type, meta, sources=["translation-server"], notes=notes)
+
+
+async def _resolve_citation(text: str, client, notes) -> Reference:
+    parsed = parse_citation(text)
+    if not parsed.get("title"):
+        raise ResolutionError(
+            "Could not parse this as a journal-article citation (expected e.g. "
+            "\"Authors, 'Title' (2018) 40(4) Journal 469\"); pass a DOI, ISBN or URL instead",
+            notes,
+        )
+    for search in (_crossref, _openalex, _semantic_scholar):
+        cands, note = await search(client, parsed)
+        notes.append(note)
+        for cand in cands:
+            ok, why = accept(cand, parsed)
+            if not ok:
+                notes.append(
+                    f"rejected {cand.get('source')} {cand.get('title', '')[:50]!r} ({cand.get('year')}): {why}"
+                )
+                continue
+            if cand.get("doi"):
+                ref = await _resolve_doi_like(cand["doi"], client, notes)
+                ref.sources.insert(0, f"citation->{cand['source']}")
+                ref.notes = notes
+                return ref
+            meta = _citation_metadata(parsed)
+            return Reference(
+                "journalArticle",
+                meta,
+                sources=[f"citation->{cand['source']}"],
+                notes=notes,
+            )
+    meta = _citation_metadata(parsed)
+    return Reference(
+        "journalArticle",
+        meta,
+        sources=["citation"],
+        verified=False,
+        tags=[CITATION_ONLY_TAG],
+        notes=notes
+        + ["no source confirmed this citation; record built from the citation text"],
+    )
+
+
+def _citation_metadata(parsed: dict) -> dict:
+    meta: dict = {
+        "title": parsed["title"],
+        "creators": _creators(parsed.get("authors", [])),
+    }
+    if parsed.get("year"):
+        meta["date"] = parsed["year"]
+    if parsed.get("container"):
+        meta["publicationTitle"] = parsed["container"]
+    fields = {k: parsed[k] for k in ("volume", "issue", "pages") if parsed.get(k)}
+    if fields:
+        meta["fields"] = fields
+    return meta
+
+
+async def resolve_reference(
+    identifier: str, client: Optional[httpx.AsyncClient] = None
+) -> Reference:
+    """Resolve any supported reference form to a ``Reference``; raises ResolutionError."""
+    kind = classify(identifier)
+    notes: list[str] = []
+    owns = client is None
+    if owns:
+        client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True)
+    try:
+        s = identifier.strip()
+        if kind in ("doi", "arxiv"):
+            s = (
+                re.sub(r"^(https?://(dx\.)?doi\.org/|doi:)", "", s, flags=re.IGNORECASE)
+                if kind == "doi"
+                else s
+            )
+            ref = await _resolve_doi_like(s, client, notes)
+        elif kind == "isbn":
+            ref = await _resolve_isbn(s, client, notes)
+        elif kind == "url":
+            ref = await _resolve_url(s, client, notes)
+        else:
+            ref = await _resolve_citation(s, client, notes)
+        ref.notes = notes
+        return ref
+    finally:
+        if owns:
+            await client.aclose()
