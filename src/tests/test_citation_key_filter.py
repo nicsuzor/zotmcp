@@ -349,6 +349,111 @@ class TestSearchMCPToolCitationKeys:
 
         assert not response.is_error
         assert response.data.total_results == 1
-        assert [r.citation_key for r in response.data.results] == [
-            "suzor2019lawless"
-        ]
+        assert [r.citation_key for r in response.data.results] == ["suzor2019lawless"]
+
+    @pytest.mark.parametrize("search_mode", ["semantic", "hybrid"])
+    @pytest.mark.parametrize(
+        ("query_keys", "expected_zotero_keys"),
+        [
+            (["gillespie2018custodians"], ["ITEM_MIXED"]),
+            (["Suzor2019Lawless"], ["ITEM_LOWER"]),
+            (["nested2022only"], ["ITEM_NESTED"]),
+            (
+                ["gillespie2018custodians", "nested2022only"],
+                ["ITEM_MIXED", "ITEM_NESTED"],
+            ),
+        ],
+    )
+    async def test_mcp_search_citation_keys_mixed_case_and_nested_only(
+        self,
+        search_mode: str,
+        query_keys: list[str],
+        expected_zotero_keys: list[str],
+    ):
+        """Regression test: semantic and hybrid search match mixed-case and nested-only keys."""
+        client = chromadb.EphemeralClient()
+        ef = _KeywordEmbeddingFunction()
+        coll = client.get_or_create_collection(
+            name="test_citation_keys_regression",
+            embedding_function=ef,
+        )
+        existing = coll.get()
+        if existing["ids"]:
+            coll.delete(ids=existing["ids"])
+
+        coll.add(
+            ids=["mixed_0", "lower_0", "nested_0", "other_0"],
+            documents=[
+                "Content moderation and platform governance in social media.",
+                "Content moderation rules and intermediary liability.",
+                "Content moderation appeals and oversight boards.",
+                "Content moderation and copyright enforcement.",
+            ],
+            metadatas=[
+                {
+                    "item_key": "ITEM_MIXED",
+                    "document_id": "ITEM_MIXED",
+                    "chunk_index": 0,
+                    "citation_key": "Gillespie2018Custodians",
+                    "title": "Custodians of the Internet",
+                    "creators": "Tarleton Gillespie",
+                    "date": "2018",
+                    "itemType": "book",
+                    "citation": "Gillespie (2018). Custodians of the Internet.",
+                },
+                {
+                    "item_key": "ITEM_LOWER",
+                    "document_id": "ITEM_LOWER",
+                    "chunk_index": 0,
+                    "citation_key": "suzor2019lawless",
+                    "title": "Lawless",
+                    "creators": "Nicolas Suzor",
+                    "date": "2019",
+                    "itemType": "book",
+                    "citation": "Suzor (2019). Lawless.",
+                },
+                {
+                    "item_key": "ITEM_NESTED",
+                    "document_id": "ITEM_NESTED",
+                    "chunk_index": 0,
+                    "zotero_data": '{"citationKey": "Nested2022Only", "itemType": "journalArticle"}',
+                    "title": "Oversight Board Appeals",
+                    "creators": "Kate Klonick",
+                    "date": "2022",
+                    "citation": "Klonick (2022). Oversight Board Appeals.",
+                },
+                {
+                    "item_key": "ITEM_OTHER",
+                    "document_id": "ITEM_OTHER",
+                    "chunk_index": 0,
+                    "citation_key": "other2023distractor",
+                    "title": "Other Paper",
+                    "creators": "Other Author",
+                    "date": "2023",
+                    "itemType": "journalArticle",
+                    "citation": "Other (2023).",
+                },
+            ],
+        )
+        tool = _make_search_tool_for_collection(coll)
+
+        with (
+            patch.object(main, "_check_chromadb_ready", return_value=None),
+            patch.object(main, "get_search_tool", return_value=tool),
+            patch.object(main, "get_collection", return_value=coll),
+        ):
+            async with Client(main.mcp) as mcp_client:
+                response = await mcp_client.call_tool(
+                    "search",
+                    {
+                        "query": "content moderation",
+                        "n_results": 10,
+                        "search_mode": search_mode,
+                        "fuzzy_threshold": 0,
+                        "citation_keys": query_keys,
+                    },
+                )
+
+        assert not response.is_error
+        returned_keys = {r.zotero_key for r in response.data.results}
+        assert returned_keys == set(expected_zotero_keys)
