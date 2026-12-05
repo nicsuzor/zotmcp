@@ -236,9 +236,31 @@ class CitationKeySearchOutput(BaseModel):
 class CreateItemOutput(BaseModel):
     """Output of the ``create_item`` tool."""
 
-    item_key: str
-    created: bool
+    model_config = ConfigDict(extra="allow")
+
+    item_key: Optional[str] = None
+    created: Optional[bool] = None
     existing_key: Optional[str] = None
+    matched_by: Optional[str] = None
+    citation_key: Optional[str] = None
+    review_keys: Optional[list[str]] = None
+    item: Optional[dict] = None
+    error: Optional[str] = None
+
+
+class GetItemLiveOutput(BaseModel):
+    """Output of the ``get_item_live`` tool (a record read back from the Zotero API)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    key: Optional[str] = None
+    version: Optional[int] = None
+    itemType: Optional[str] = None
+    title: Optional[str] = None
+    citationKey: Optional[str] = None
+    tags: Optional[list[str]] = None
+    children: Optional[list[dict]] = None
+    error: Optional[str] = None
 
 
 class AddTagsOutput(BaseModel):
@@ -286,3 +308,7 @@ class ResolveAndCreateOutput(BaseModel):
     pdf_attachment: Optional[str] = None
     error: Optional[str] = None
     resolved: Optional[bool] = None
+    matched_by: Optional[str] = None
+    citation_key: Optional[str] = None
+    item: Optional[dict] = None
+    review_keys: Optional[list[str]] = None

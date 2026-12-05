@@ -3,6 +3,7 @@
 All pyzotero calls and HTTP calls are mocked — no live Zotero API or internet
 access required.
 """
+
 from __future__ import annotations
 
 import os
@@ -57,6 +58,26 @@ def _make_journal_template():
     }
 
 
+def _stage_upload(mock_zot, success=(), failure=(), unchanged=()):
+    """Stage pyzotero's two-step stored upload: create the attachment item, upload bytes."""
+    mock_zot.item_template.return_value = {
+        "itemType": "attachment",
+        "linkMode": "imported_file",
+        "title": "",
+        "filename": "",
+        "contentType": "",
+        "md5": None,
+        "mtime": None,
+        "tags": [],
+    }
+    mock_zot.create_items.return_value = {"success": {"0": "NEWATTACH"}, "failed": {}}
+    mock_zot.upload_attachments.return_value = {
+        "success": list(success),
+        "failure": list(failure),
+        "unchanged": list(unchanged),
+    }
+
+
 def _existing_item(key="EXISTKEY", doi="10.1234/test", version=5):
     return {
         "key": key,
@@ -77,13 +98,24 @@ def _existing_item(key="EXISTKEY", doi="10.1234/test", version=5):
 
 class TestCreateItem:
     def test_create_item_success(self):
-        """Happy path: no existing item, create succeeds, returns new key."""
+        """Happy path: no match, create succeeds, item is read back from the API."""
         writer, mock_zot = _make_writer()
         mock_zot.item_template.return_value = _make_journal_template()
-        mock_zot.items.return_value = []  # No dedup hit
+        mock_zot.items.return_value = []  # no candidates
         mock_zot.create_items.return_value = {
             "success": {"0": "NEWKEY123"},
             "failed": {},
+        }
+        mock_zot.item.return_value = {
+            "key": "NEWKEY123",
+            "version": 7,
+            "data": {
+                "itemType": "journalArticle",
+                "title": "Test Paper",
+                "DOI": "10.1234/test",
+                "citationKey": "",
+                "tags": [{"tag": "incoming/test"}],
+            },
         }
 
         result = writer.create_item(
@@ -93,20 +125,20 @@ class TestCreateItem:
                 "creators": [],
                 "doi": "10.1234/test",
             },
-            dedupe_by="doi",
             incoming_tag="incoming/test",
         )
 
         assert result["created"] is True
         assert result["item_key"] == "NEWKEY123"
         assert result["existing_key"] is None
+        assert result["read_back"] is True
+        assert result["item"]["tags"] == ["incoming/test"]
         mock_zot.create_items.assert_called_once()
 
     def test_create_item_dedup_existing(self):
         """If DOI matches an existing item, return it without creating."""
         writer, mock_zot = _make_writer()
         mock_zot.items.return_value = [_existing_item()]
-        # item_template shouldn't be called — dedup bails out early
         mock_zot.item_template.return_value = _make_journal_template()
 
         result = writer.create_item(
@@ -116,18 +148,20 @@ class TestCreateItem:
                 "creators": [],
                 "doi": "10.1234/test",
             },
-            dedupe_by="doi",
+            incoming_tag="incoming/test",
         )
 
         assert result["created"] is False
         assert result["item_key"] == "EXISTKEY"
         assert result["existing_key"] == "EXISTKEY"
+        assert result["matched_by"] == "doi"
         mock_zot.create_items.assert_not_called()
+        # Fail-safe: the existing item is not modified, not even by adding the tag.
+        mock_zot.update_item.assert_not_called()
 
     def test_create_item_doi_normalisation_in_dedup(self):
         """DOI with URL prefix still matches bare DOI in library."""
         writer, mock_zot = _make_writer()
-        # Library item has bare DOI
         mock_zot.items.return_value = [_existing_item(doi="10.1234/test")]
 
         result = writer.create_item(
@@ -137,7 +171,6 @@ class TestCreateItem:
                 "creators": [],
                 "doi": "https://doi.org/10.1234/test",  # URL-prefixed
             },
-            dedupe_by="doi",
         )
 
         assert result["created"] is False
@@ -304,11 +337,9 @@ class TestStoredAttachment:
         """Happy path: download PDF, upload as imported_file, return key."""
         writer, mock_zot = _make_writer()
         mock_zot.children.return_value = []  # no existing attachment
-        mock_zot.attachment_both.return_value = {
-            "success": [{"key": "ATTACHKEY", "title": "Full Text PDF"}],
-            "failure": [],
-            "unchanged": [],
-        }
+        _stage_upload(
+            mock_zot, success=[{"key": "ATTACHKEY", "title": "Full Text PDF"}]
+        )
 
         with respx.mock:
             respx.get("https://example.com/paper.pdf").mock(
@@ -323,10 +354,16 @@ class TestStoredAttachment:
         assert result["stored"] is True
         assert result["bytes"] == len(PDF_BYTES)
         assert result["content_type"] == "application/pdf"
-        # Uploaded under the right parent, with title preserved
-        args, _ = mock_zot.attachment_both.call_args
-        assert args[1] == "PARENTKEY"  # parentid
-        assert args[0][0][0] == "Full Text PDF"  # (title, path) tuple title
+        # The attachment item is created under the right parent with a BARE filename
+        # (a path in `filename` is what made Zotero answer 400 on 2026-12-05).
+        template = mock_zot.create_items.call_args[0][0][0]
+        assert template["parentItem"] == "PARENTKEY"
+        assert template["title"] == "Full Text PDF"
+        assert template["filename"] == "Full Text PDF.pdf"
+        assert "/" not in template["filename"]
+        up_args, up_kwargs = mock_zot.upload_attachments.call_args
+        assert up_args[0] == [{"key": "NEWATTACH", "filename": "Full Text PDF.pdf"}]
+        assert up_kwargs["basedir"]
 
     def test_stored_attachment_idempotent(self):
         """An existing imported attachment with the same title → no re-upload."""
@@ -349,7 +386,7 @@ class TestStoredAttachment:
         assert result["attachment_key"] == "EXISTATTACH"
         assert result["created"] is False
         assert result["stored"] is True
-        mock_zot.attachment_both.assert_not_called()
+        mock_zot.create_items.assert_not_called()
 
     def test_stored_attachment_rejects_non_pdf(self):
         """An HTML landing page (not a real PDF) → ZoteroWriteError, no upload."""
@@ -367,7 +404,7 @@ class TestStoredAttachment:
                     "PARENTKEY", "https://example.com/landing.html"
                 )
 
-        mock_zot.attachment_both.assert_not_called()
+        mock_zot.create_items.assert_not_called()
 
     def test_stored_attachment_upload_failure_raises(self):
         """Zotero reports the upload in the failure bucket → ZoteroWriteError."""
@@ -375,11 +412,7 @@ class TestStoredAttachment:
 
         writer, mock_zot = _make_writer()
         mock_zot.children.return_value = []
-        mock_zot.attachment_both.return_value = {
-            "success": [],
-            "failure": [{"key": None}],
-            "unchanged": [],
-        }
+        _stage_upload(mock_zot, failure=[{"key": "NEWATTACH"}])
 
         with respx.mock:
             respx.get("https://example.com/paper.pdf").mock(
@@ -395,11 +428,7 @@ class TestStoredAttachment:
         'unchanged' bucket — still a valid attachment key, created=False."""
         writer, mock_zot = _make_writer()
         mock_zot.children.return_value = []
-        mock_zot.attachment_both.return_value = {
-            "success": [],
-            "failure": [],
-            "unchanged": [{"key": "ATTACHKEY"}],
-        }
+        _stage_upload(mock_zot, unchanged=[{"key": "ATTACHKEY"}])
 
         with respx.mock:
             respx.get("https://example.com/paper.pdf").mock(
@@ -431,7 +460,7 @@ class TestStoredAttachment:
                         "PARENTKEY", "https://example.com/big.pdf"
                     )
 
-        mock_zot.attachment_both.assert_not_called()
+        mock_zot.create_items.assert_not_called()
 
     def test_stored_attachment_http_error_wrapped(self):
         """A non-2xx download → ZoteroWriteError (wrapped), no upload."""
@@ -449,7 +478,7 @@ class TestStoredAttachment:
                     "PARENTKEY", "https://example.com/missing.pdf"
                 )
 
-        mock_zot.attachment_both.assert_not_called()
+        mock_zot.create_items.assert_not_called()
 
 
 class TestSafePdfFilename:
@@ -541,9 +570,9 @@ ARXIV_XML_RESPONSE = """<?xml version="1.0" encoding="UTF-8"?>
 async def test_resolve_arxiv_id():
     """arXiv API mock → PaperInfo with correct fields."""
     with respx.mock:
-        respx.get(
-            "https://export.arxiv.org/api/query?id_list=2605.29800"
-        ).mock(return_value=httpx.Response(200, text=ARXIV_XML_RESPONSE))
+        respx.get("https://export.arxiv.org/api/query?id_list=2605.29800").mock(
+            return_value=httpx.Response(200, text=ARXIV_XML_RESPONSE)
+        )
 
         from zotmcp.source_resolver import resolve_paper
 
@@ -562,9 +591,9 @@ async def test_resolve_arxiv_id():
 async def test_resolve_arxiv_id_with_prefix():
     """arxiv: prefix is detected and stripped."""
     with respx.mock:
-        respx.get(
-            "https://export.arxiv.org/api/query?id_list=2605.29800"
-        ).mock(return_value=httpx.Response(200, text=ARXIV_XML_RESPONSE))
+        respx.get("https://export.arxiv.org/api/query?id_list=2605.29800").mock(
+            return_value=httpx.Response(200, text=ARXIV_XML_RESPONSE)
+        )
 
         from zotmcp.source_resolver import resolve_paper
 
@@ -607,9 +636,9 @@ async def test_resolve_doi_with_unpaywall_hit():
         respx.get(f"https://api.crossref.org/works/{doi}").mock(
             return_value=httpx.Response(200, json=CROSSREF_RESPONSE)
         )
-        respx.get(
-            f"https://api.unpaywall.org/v2/{doi}?email={email}"
-        ).mock(return_value=httpx.Response(200, json=UNPAYWALL_HIT))
+        respx.get(f"https://api.unpaywall.org/v2/{doi}?email={email}").mock(
+            return_value=httpx.Response(200, json=UNPAYWALL_HIT)
+        )
 
         from zotmcp.source_resolver import resolve_paper
 
@@ -633,9 +662,9 @@ async def test_resolve_doi_no_free_pdf():
         respx.get(f"https://api.crossref.org/works/{doi}").mock(
             return_value=httpx.Response(200, json=CROSSREF_RESPONSE)
         )
-        respx.get(
-            f"https://api.unpaywall.org/v2/{doi}?email={email}"
-        ).mock(return_value=httpx.Response(200, json=UNPAYWALL_MISS))
+        respx.get(f"https://api.unpaywall.org/v2/{doi}?email={email}").mock(
+            return_value=httpx.Response(200, json=UNPAYWALL_MISS)
+        )
         respx.get(
             f"https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}"
             "?fields=openAccessPdf,title,authors,year,abstract"
@@ -666,9 +695,9 @@ async def test_resolve_doi_semantic_scholar_fallback():
         respx.get(f"https://api.crossref.org/works/{doi}").mock(
             return_value=httpx.Response(200, json=CROSSREF_RESPONSE)
         )
-        respx.get(
-            f"https://api.unpaywall.org/v2/{doi}?email={email}"
-        ).mock(return_value=httpx.Response(200, json=UNPAYWALL_MISS))
+        respx.get(f"https://api.unpaywall.org/v2/{doi}?email={email}").mock(
+            return_value=httpx.Response(200, json=UNPAYWALL_MISS)
+        )
         respx.get(
             f"https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}"
             "?fields=openAccessPdf,title,authors,year,abstract"
