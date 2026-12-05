@@ -345,9 +345,7 @@ def filter_by_date_range(
 def normalize_doi(doi: str) -> str:
     """Normalize a DOI for comparison: lowercase, trim, strip common prefixes."""
     normalized = (doi or "").lower().strip()
-    return re.sub(
-        r"^(doi:|https?://(?:dx\.)?doi\.org/)", "", normalized
-    )
+    return re.sub(r"^(doi:|https?://(?:dx\.)?doi\.org/)", "", normalized)
 
 
 def search_by_doi(doi: str, all_metadata: list[dict]) -> Optional[dict]:
@@ -374,6 +372,46 @@ def search_by_doi(doi: str, all_metadata: list[dict]) -> Optional[dict]:
             return metadata
 
     return None
+
+
+def normalize_citation_keys(
+    citation_keys: Optional[list[str]],
+) -> Optional[set[str]]:
+    """Normalize an optional list of citation keys for case-insensitive matching.
+
+    Returns None when ``citation_keys`` is None (no filter), or a set of
+    stripped, lowercased non-empty keys (empty set when an empty/blank list
+    is supplied).
+    """
+    if citation_keys is None:
+        return None
+    return {
+        k.strip().lower() for k in citation_keys if isinstance(k, str) and k.strip()
+    }
+
+
+def filter_by_citation_keys(
+    metadata: dict,
+    citation_keys: Optional[list[str] | set[str]] = None,
+) -> bool:
+    """Return True if metadata's citation key matches the citation_keys allowlist."""
+    if citation_keys is None:
+        return True
+
+    allowed = (
+        citation_keys
+        if isinstance(citation_keys, set)
+        else normalize_citation_keys(citation_keys)
+    )
+    if not allowed:
+        return False
+
+    from zotmcp import _derive_citation_key
+
+    item_key = _derive_citation_key(metadata)
+    if not item_key:
+        return False
+    return item_key.strip().lower() in allowed
 
 
 def search_by_citation_key(

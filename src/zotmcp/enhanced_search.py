@@ -4,6 +4,8 @@ This module provides high-level search functions that combine semantic search
 with fuzzy metadata matching for improved discovery.
 """
 
+import asyncio
+from types import SimpleNamespace
 from typing import Optional
 
 from buttermilk.tools import ChromaDBSearchTool
@@ -12,15 +14,69 @@ from zotmcp.search_utils import (
     SearchResult,
     combine_scores,
     deduplicate_results,
+    filter_by_citation_keys,
     filter_by_date_range,
     filter_corrupted_results,
     fuzzy_match_author,
     fuzzy_match_metadata,
     get_metadata_field,
+    normalize_citation_keys,
     rank_results,
     search_by_citation_key,
     search_by_doi,
 )
+
+
+async def _semantic_candidates(
+    search_tool: ChromaDBSearchTool,
+    collection,
+    query: str,
+    n_results: int,
+    citation_keys: Optional[list[str]] = None,
+):
+    """Fetch semantic candidate chunks, pushing citation_keys into ChromaDB `where`."""
+    if citation_keys is None:
+        return await search_tool.search(query=query, n_results=n_results)
+
+    raw_keys = [k.strip() for k in citation_keys if isinstance(k, str) and k.strip()]
+    if not raw_keys:
+        return []
+
+    query_n = n_results
+    if hasattr(collection, "count"):
+        count = collection.count()
+        if isinstance(count, int):
+            if count == 0:
+                return []
+            query_n = min(n_results, count)
+
+    results = await asyncio.to_thread(
+        collection.query,
+        query_texts=[query],
+        n_results=query_n,
+        where={"citation_key": {"$in": raw_keys}},
+        include=["documents", "metadatas", "distances"],
+    )
+
+    candidates = []
+    ids = results.get("ids") or []
+    if ids and ids[0]:
+        documents = results["documents"][0]
+        metadatas = results["metadatas"][0]
+        distances = results["distances"][0]
+        for doc_id, doc, meta, dist in zip(ids[0], documents, metadatas, distances):
+            meta_dict = dict(meta)
+            candidates.append(
+                SimpleNamespace(
+                    id=doc_id,
+                    content=doc,
+                    document_id=str(meta_dict.get("document_id", doc_id)),
+                    document_title=meta_dict.get("document_title"),
+                    metadata=meta_dict,
+                    score=1.0 - dist,
+                )
+            )
+    return candidates
 
 
 async def fuzzy_metadata_search(
@@ -33,6 +89,7 @@ async def fuzzy_metadata_search(
     date_to: Optional[int] = None,
     item_type: Optional[str] = None,
     max_items_to_scan: int = 20000,
+    citation_keys: Optional[list[str]] = None,
 ) -> list[SearchResult]:
     """Search metadata fields using fuzzy string matching.
 
@@ -55,6 +112,10 @@ async def fuzzy_metadata_search(
     Returns:
         List of SearchResult objects ranked by fuzzy score
     """
+    allowed_keys = normalize_citation_keys(citation_keys)
+    if allowed_keys is not None and not allowed_keys:
+        return []
+
     # One chunk per item — ensures every unique item in the library is evaluated,
     # not just the first N chunks (which may cover only a small fraction of items
     # when documents have many chunks each).
@@ -81,6 +142,9 @@ async def fuzzy_metadata_search(
             continue
 
         if not filter_by_date_range(meta, date_from, date_to):
+            continue
+
+        if not filter_by_citation_keys(meta, allowed_keys):
             continue
 
         # Fuzzy match against metadata fields
@@ -113,6 +177,7 @@ async def fuzzy_author_search(
     date_to: Optional[int] = None,
     item_type: Optional[str] = None,
     max_items_to_scan: int = 20000,
+    citation_keys: Optional[list[str]] = None,
 ) -> list[SearchResult]:
     """Search for items by author name with fuzzy matching.
 
@@ -132,6 +197,10 @@ async def fuzzy_author_search(
     Returns:
         List of SearchResult objects ranked by fuzzy score
     """
+    allowed_keys = normalize_citation_keys(citation_keys)
+    if allowed_keys is not None and not allowed_keys:
+        return []
+
     try:
         results = collection.get(
             where={"chunk_index": 0}, include=["metadatas", "documents"]
@@ -155,6 +224,9 @@ async def fuzzy_author_search(
             continue
 
         if not filter_by_date_range(meta, date_from, date_to):
+            continue
+
+        if not filter_by_citation_keys(meta, allowed_keys):
             continue
 
         # Fuzzy match author name
@@ -193,6 +265,7 @@ async def hybrid_search(
     date_to: Optional[int] = None,
     item_type: Optional[str] = None,
     exclude_corrupted: bool = True,
+    citation_keys: Optional[list[str]] = None,
 ) -> list[SearchResult]:
     """Hybrid search combining semantic similarity and fuzzy metadata matching.
 
@@ -216,8 +289,14 @@ async def hybrid_search(
     Returns:
         List of SearchResult objects ranked by combined score
     """
+    allowed_keys = normalize_citation_keys(citation_keys)
+    if allowed_keys is not None and not allowed_keys:
+        return []
+
     # Run semantic search
-    semantic_results = await search_tool.search(query=query, n_results=n_results * 3)
+    semantic_results = await _semantic_candidates(
+        search_tool, collection, query, n_results * 3, citation_keys=citation_keys
+    )
 
     # Build hybrid results
     hybrid_results = []
@@ -232,6 +311,9 @@ async def hybrid_search(
             continue
 
         if not filter_by_date_range(meta, date_from, date_to):
+            continue
+
+        if not filter_by_citation_keys(meta, allowed_keys):
             continue
 
         # Calculate fuzzy score for this item
@@ -300,9 +382,7 @@ async def search_by_doi_async(collection, doi: str) -> Optional[dict]:
 
     # Fallback: scan unique items (one chunk per item) so we don't pay for all chunks.
     try:
-        results = collection.get(
-            where={"chunk_index": 0}, include=["metadatas"]
-        )
+        results = collection.get(where={"chunk_index": 0}, include=["metadatas"])
     except Exception:
         results = collection.get(limit=20000, include=["metadatas"])
     return search_by_doi(doi, results["metadatas"])
@@ -336,6 +416,7 @@ async def advanced_search(
     fuzzy_threshold: int = 60,
     semantic_weight: float = 0.6,
     exclude_corrupted: bool = True,
+    citation_keys: Optional[list[str]] = None,
 ) -> list[SearchResult]:
     """Advanced search with multiple modes and filters.
 
@@ -378,9 +459,17 @@ async def advanced_search(
 
     # Execute search based on mode
     if search_mode == "semantic":
+        allowed_keys = normalize_citation_keys(citation_keys)
+        if allowed_keys is not None and not allowed_keys:
+            return []
+
         # Pure semantic search
-        semantic_results = await search_tool.search(
-            query=search_query, n_results=n_results * 2
+        semantic_results = await _semantic_candidates(
+            search_tool,
+            collection,
+            search_query,
+            n_results * 2,
+            citation_keys=citation_keys,
         )
 
         results = []
@@ -392,6 +481,8 @@ async def advanced_search(
             if item_type and meta.get("itemType") != item_type:
                 continue
             if not filter_by_date_range(meta, date_from, date_to):
+                continue
+            if not filter_by_citation_keys(meta, allowed_keys):
                 continue
 
             results.append(
@@ -424,6 +515,7 @@ async def advanced_search(
                 date_from,
                 date_to,
                 item_type,
+                citation_keys=citation_keys,
             )
         else:
             return await fuzzy_metadata_search(
@@ -435,6 +527,7 @@ async def advanced_search(
                 date_from,
                 date_to,
                 item_type,
+                citation_keys=citation_keys,
             )
 
     else:  # hybrid
@@ -451,4 +544,5 @@ async def advanced_search(
             date_to,
             item_type,
             exclude_corrupted,
+            citation_keys=citation_keys,
         )
