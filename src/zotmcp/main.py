@@ -76,6 +76,7 @@ from zotmcp.models import (  # noqa: E402
     CollectionInfoOutput,
     CreateItemOutput,
     FindItemsLiveOutput,
+    GetFulltextLiveOutput,
     GetItemLiveOutput,
     DoiSearchOutput,
     ImportAttachmentOutput,
@@ -1214,6 +1215,35 @@ async def get_item_live(item_key: str) -> GetItemLiveOutput:
         )
     except Exception as e:
         raise ToolError(f"{e} (item_key={item_key})") from e
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_fulltext_live(attachment_key: str) -> GetFulltextLiveOutput:
+    """Read an attachment's indexed full-text content and character/page counts from Zotero.
+
+    Calls Zotero's ``/items/<attachment_key>/fulltext`` endpoint directly (not the
+    local vector cache). Returns ``indexed: False`` when Zotero has no full-text
+    index for the attachment (HTTP 404).
+
+    Args:
+        attachment_key: Zotero key of the attachment item (e.g. a child PDF key).
+
+    Returns:
+        {"attachment_key", "indexed", "content", "indexedChars", "totalChars",
+         "indexedPages", "totalPages"}
+
+    Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
+    """
+    try:
+        writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+    try:
+        return await asyncio.get_event_loop().run_in_executor(
+            None, lambda: writer.read_fulltext(attachment_key)
+        )
+    except Exception as e:
+        raise ToolError(f"{e} (attachment_key={attachment_key})") from e
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)

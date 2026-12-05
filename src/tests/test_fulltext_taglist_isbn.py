@@ -196,6 +196,106 @@ async def test_resolve_and_create_indexes_only_a_pdf_stored_for_a_new_item():
     assert out["fulltext"] is None
 
 
+async def test_resolve_and_create_indexes_fulltext_when_upload_is_unchanged():
+    """When Zotero's upload auth returns {"exists": 1}, pyzotero puts the newly
+    created attachment into `unchanged` rather than `success`. Fulltext must still
+    be written so resolve_and_create does not return fulltext=None."""
+    writer, z = _make_writer()
+    z.items.return_value = []
+    z.item_template.side_effect = lambda item_type, **kw: (
+        {"itemType": "attachment", "tags": []}
+        if item_type == "attachment"
+        else {
+            "itemType": item_type,
+            "title": "",
+            "creators": [],
+            "tags": [],
+            "citationKey": "",
+        }
+    )
+    z.create_items.side_effect = [
+        {"success": {"0": "NEWITEM"}},
+        {"success": {"0": "NEWATTACH"}},
+    ]
+    z.item.return_value = {
+        "key": "NEWITEM",
+        "version": 1,
+        "data": {"title": "T", "tags": []},
+    }
+    z.children.return_value = []
+    _stage_upload(z, unchanged=[{"key": "NEWATTACH"}])
+    z.fulltext_item.side_effect = ze.ResourceNotFoundError("404")
+
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://example.com/p.pdf",
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        respx.mock,
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        respx.get("https://example.com/p.pdf").mock(
+            return_value=httpx.Response(200, content=PDF)
+        )
+        out = await zm.resolve_and_create.fn(identifier="10.1/x")
+
+    assert out["pdf_attachment"] == "stored"
+    assert out["fulltext"] is not None
+    assert out["fulltext"]["status"] == "indexed"
+    key, payload = z.set_fulltext.call_args[0]
+    assert key == "NEWATTACH"
+    assert "zotmcpxylophone" in payload["content"]
+
+
+async def test_get_fulltext_live_reads_text_and_pdf_and_unindexed():
+    writer, z = _make_writer()
+
+    # 1. Text-based attachment: Zotero returns content, indexedChars, totalChars
+    z.fulltext_item.return_value = {
+        "content": "hello world",
+        "indexedChars": 11,
+        "totalChars": 20,
+    }
+    with patch.object(zm, "_get_writer", return_value=writer):
+        out = await zm.get_fulltext_live.fn(attachment_key="TEXTATT")
+    assert out["attachment_key"] == "TEXTATT"
+    assert out["indexed"] is True
+    assert out["content"] == "hello world"
+    assert out["indexedChars"] == 11
+    assert out["totalChars"] == 20
+
+    # 2. PDF attachment: Zotero returns content, indexedPages, totalPages (no totalChars)
+    z.fulltext_item.return_value = {
+        "content": "pdf body",
+        "indexedPages": 2,
+        "totalPages": 5,
+    }
+    with patch.object(zm, "_get_writer", return_value=writer):
+        out = await zm.get_fulltext_live.fn(attachment_key="PDFATT")
+    assert out["indexed"] is True
+    assert out["content"] == "pdf body"
+    assert out["indexedChars"] == len("pdf body")
+    assert out["totalChars"] is None
+    assert out["indexedPages"] == 2
+    assert out["totalPages"] == 5
+
+    # 3. Unindexed attachment: Zotero returns 404 (ResourceNotFoundError)
+    z.fulltext_item.side_effect = ze.ResourceNotFoundError("404")
+    with patch.object(zm, "_get_writer", return_value=writer):
+        out = await zm.get_fulltext_live.fn(attachment_key="EMPTYATT")
+    assert out["attachment_key"] == "EMPTYATT"
+    assert out["indexed"] is False
+    assert out["content"] is None
+    assert out["indexedChars"] == 0
+    assert out["totalChars"] is None
+
+
 # ── g2: list by tag / Zotero search ─────────────────────────────────────────
 
 
