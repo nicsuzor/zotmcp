@@ -15,7 +15,7 @@ import sys
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 # Size threshold for large documents (500KB)
 SIZE_THRESHOLD = 500 * 1024
@@ -52,9 +52,41 @@ structlog.configure(
 from buttermilk import init_async, logger  # noqa: E402
 from buttermilk.tools import ChromaDBSearchTool  # noqa: E402
 from fastmcp import FastMCP  # noqa: E402
+from fastmcp.exceptions import ToolError  # noqa: E402
+from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS  # noqa: E402
+from mcp.types import (  # noqa: E402
+    ListToolsRequest,
+    ListToolsResult,
+    ServerResult,
+    ToolAnnotations,
+)
+from pydantic import Field  # noqa: E402
 
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
+
+if "2026-07-28" not in SUPPORTED_PROTOCOL_VERSIONS:
+    SUPPORTED_PROTOCOL_VERSIONS.append("2026-07-28")
+
+from zotmcp.models import (  # noqa: E402
+    AddNoteOutput,
+    AddTagsOutput,
+    AuthorSearchOutput,
+    CitationKeySearchOutput,
+    CollectionInfoOutput,
+    CreateItemOutput,
+    DoiSearchOutput,
+    ImportAttachmentOutput,
+    ItemOutput,
+    LinkAttachmentOutput,
+    OpenAlexPaperDetails,
+    OpenAlexPaperSummary,
+    ResolveAndCreateOutput,
+    SearchOutput,
+    SimilarItemsOutput,
+    VersionInfoOutput,
+)
+from zotmcp.telemetry import StatelessMcpMiddleware, configure_tracing  # noqa: E402
 
 
 import hydra  # For configuration management  # noqa: E402
@@ -180,8 +212,53 @@ async def lifespan_manager(server: FastMCP):
     logger.info("Shutting down ZotMCP")
 
 
-# Initialize MCP server with lifespan manager
-mcp = FastMCP("ZotMCP - Academic Literature Search", lifespan=lifespan_manager)
+# Initialize MCP server with lifespan manager, stateless OTel middleware, and strict validation
+mcp = FastMCP(
+    "ZotMCP - Academic Literature Search",
+    instructions=None,
+    lifespan=lifespan_manager,
+    strict_input_validation=True,
+    middleware=[StatelessMcpMiddleware()],
+)
+
+READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+WRITE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+
+
+async def _deterministic_list_tools_handler(req: ListToolsRequest) -> ServerResult:
+    """Return tools sorted deterministically by name with SEP-2549 cache metadata."""
+    tools = await mcp._list_tools_mcp()
+    tools_sorted = sorted(tools, key=lambda t: t.name)
+    mcp._mcp_server._tool_cache.clear()
+    for tool in tools_sorted:
+        mcp._mcp_server._tool_cache[tool.name] = tool
+    list_result = ListToolsResult(tools=tools_sorted)
+    list_result.meta = {
+        "io.modelcontextprotocol/cache": {
+            "ttlMs": 300_000,
+            "cacheScope": "server",
+        }
+    }
+    return ServerResult(list_result)
+
+
+mcp._mcp_server.request_handlers[ListToolsRequest] = _deterministic_list_tools_handler
 
 
 def _check_chromadb_ready() -> Optional[dict]:
@@ -290,11 +367,11 @@ def extract_citation_metadata(
     return citation, doi_or_url, uri, zotero_key, citation_key, zotero_web_link
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def search(
     query: str,
-    n_results: int = 10,
-    search_mode: str = "hybrid",
+    n_results: int = Field(default=10, ge=1, le=100),
+    search_mode: Literal["hybrid", "semantic", "metadata"] = "hybrid",
     filter_type: Optional[str] = None,
     author: Optional[str] = None,
     title: Optional[str] = None,
@@ -305,7 +382,7 @@ async def search(
     exclude_corrupted: bool = True,
     include_excerpt: bool = False,
     citation_keys: Optional[list[str]] = None,
-) -> dict:
+) -> SearchOutput:
     """Search the Zotero library with semantic, fuzzy, or hybrid search.
 
     This is the main search tool with multiple modes and advanced filtering:
@@ -346,16 +423,15 @@ async def search(
     """
     # Check if ChromaDB is ready
     if error_response := _check_chromadb_ready():
-        return error_response
+        raise ToolError(error_response["error"])
 
     try:
         n_results = min(n_results, 100)
 
         if search_mode not in ["hybrid", "semantic", "metadata"]:
-            return {
-                "error": f"Invalid search_mode: {search_mode}. Must be 'hybrid', 'semantic', or 'metadata'",
-                "results": [],
-            }
+            raise ToolError(
+                f"Invalid search_mode: {search_mode}. Must be 'hybrid', 'semantic', or 'metadata'"
+            )
 
         tool = get_search_tool()
         coll = get_collection()
@@ -389,17 +465,15 @@ async def search(
             "results": formatted_results,
         }
 
+    except ToolError:
+        raise
     except Exception as e:
         logger.error(f"Search error: {e}", exc_info=True)
-        return {
-            "error": str(e),
-            "results": [],
-            "total_results": 0,
-        }
+        raise ToolError(str(e)) from e
 
 
-@mcp.tool()
-def get_item(item_key: str) -> dict:
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+def get_item(item_key: str) -> ItemOutput:
     """Retrieve full text and metadata for a specific Zotero item.
 
     Args:
@@ -417,7 +491,7 @@ def get_item(item_key: str) -> dict:
     )
 
     if not results["documents"]:
-        return {"error": f"Item {item_key} not found"}
+        raise ToolError(f"Item {item_key} not found")
 
     # Get all chunks and sort by chunk_index
     chunk_count = len(results["documents"])
@@ -478,8 +552,8 @@ def get_item(item_key: str) -> dict:
     }
 
 
-@mcp.tool()
-def get_similar_items(item_key: str, n_results: int = 5) -> dict:
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+def get_similar_items(item_key: str, n_results: int = 5) -> SimilarItemsOutput:
     """Find items similar to a given Zotero item.
 
     Args:
@@ -497,7 +571,7 @@ def get_similar_items(item_key: str, n_results: int = 5) -> dict:
     )
 
     if not item_results["documents"]:
-        return {"error": f"Item {item_key} not found"}
+        raise ToolError(f"Item {item_key} not found")
 
     # Use the first chunk as query
     query_text = item_results["documents"][0]
@@ -544,8 +618,8 @@ def get_similar_items(item_key: str, n_results: int = 5) -> dict:
     return {"source_item": item_key, "similar_items": similar_items}
 
 
-@mcp.tool()
-def get_version_info() -> dict:
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+def get_version_info() -> VersionInfoOutput:
     """Get version information for zotmcp and key dependencies.
 
     Returns:
@@ -565,8 +639,8 @@ def get_version_info() -> dict:
     return versions
 
 
-@mcp.tool()
-def get_collection_info() -> dict:
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+def get_collection_info() -> CollectionInfoOutput:
     """Get information about the Zotero library collection.
 
     Returns:
@@ -625,15 +699,15 @@ from zotmcp.enhanced_search import (  # noqa: E402
 from zotmcp.search_utils import SearchResult  # noqa: E402
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def search_papers(
     query: str,
     year_from: Optional[int] = None,
     year_to: Optional[int] = None,
     open_access_only: bool = False,
     limit: int = 25,
-    fields: Optional[list] = None,
-) -> list:
+    fields: Optional[list[str]] = None,
+) -> list[OpenAlexPaperSummary]:
     """Search for academic papers using OpenAlex API.
 
     Discover new literature beyond your Zotero library. OpenAlex provides free
@@ -662,13 +736,13 @@ async def search_papers(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_paper_citations(
     paper_id: str,
     limit: int = 50,
     year_from: Optional[int] = None,
-    fields: Optional[list] = None,
-) -> list:
+    fields: Optional[list[str]] = None,
+) -> list[OpenAlexPaperSummary]:
     """Get papers that CITE a specific paper (forward citations).
 
     Explore citation networks to discover recent work building on foundational papers.
@@ -693,12 +767,12 @@ async def get_paper_citations(
     return await _get_paper_citations(paper_id, limit, year_from, fields=fields)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_referenced_works(
     paper_id: str,
     limit: int = 50,
-    fields: Optional[list] = None,
-) -> list:
+    fields: Optional[list[str]] = None,
+) -> list[OpenAlexPaperSummary]:
     """Get papers referenced by a given paper (backward citations).
 
     Useful for understanding foundational work and context.
@@ -719,13 +793,13 @@ async def get_referenced_works(
     return await _get_referenced_works(paper_id, limit, fields=fields)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def search_openalex_author(
     author_name: str,
     limit: int = 50,
     year_from: Optional[int] = None,
-    fields: Optional[list] = None,
-) -> list:
+    fields: Optional[list[str]] = None,
+) -> list[OpenAlexPaperSummary]:
     """Search for papers by author using OpenAlex API - discovers NEW papers beyond your Zotero library.
 
     This tool searches the OpenAlex database (240M+ papers) for works by a specific author.
@@ -753,12 +827,12 @@ async def search_openalex_author(
     return await _search_openalex_author(author_name, limit, year_from, fields=fields)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def search_library_by_author(
     author_name: str,
     n_results: int = 20,
     fuzzy_threshold: int = 70,
-) -> dict:
+) -> AuthorSearchOutput:
     """Search for papers by author in YOUR Zotero library using fuzzy name matching.
 
     This tool searches your personal Zotero library collection for papers by a specific
@@ -782,7 +856,7 @@ async def search_library_by_author(
     """
     # Check if ChromaDB is ready
     if error_response := _check_chromadb_ready():
-        return error_response
+        raise ToolError(error_response["error"])
 
     try:
         from zotmcp.search_utils import get_metadata_field
@@ -813,27 +887,27 @@ async def search_library_by_author(
             "results": formatted_results,
         }
 
+    except ToolError:
+        raise
     except Exception as e:
         logger.error(f"Library author search error: {e}", exc_info=True)
-        return {
-            "error": str(e),
-            "results": [],
-            "total_results": 0,
-        }
+        raise ToolError(str(e)) from e
 
 
-@mcp.tool()
-async def get_paper_details(paper_id: str) -> dict:
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_paper_details(paper_id: str) -> OpenAlexPaperDetails:
     """Get detailed information about a specific paper.
 
     Args:
         paper_id: OpenAlex ID or DOI
 
     Returns:
-        Paper dictionary with full details, or None if not found
+        Paper dictionary with full details
     """
     result = await _get_paper_details(paper_id)
-    return result if result else {"error": "Paper not found"}
+    if not result:
+        raise ToolError("Paper not found")
+    return result
 
 
 def _format_search_result(result: SearchResult, include_excerpt: bool = False) -> dict:
@@ -888,8 +962,8 @@ def _format_search_result(result: SearchResult, include_excerpt: bool = False) -
 # Note: Enhanced search capabilities are now integrated into the main 'search' tool above
 
 
-@mcp.tool()
-async def search_by_doi(doi: str) -> dict:
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def search_by_doi(doi: str) -> DoiSearchOutput:
     """Search for an item by DOI (exact match).
 
     Args:
@@ -904,14 +978,14 @@ async def search_by_doi(doi: str) -> dict:
     """
     # Check if ChromaDB is ready
     if error_response := _check_chromadb_ready():
-        return error_response
+        raise ToolError(error_response["error"])
 
     try:
         coll = get_collection()
         metadata = await search_by_doi_async(coll, doi)
 
         if not metadata:
-            return {"error": f"No item found with DOI: {doi}"}
+            raise ToolError(f"No item found with DOI: {doi}")
 
         # Extract citation info
         citation, doi_or_url, uri, zotero_key, citation_key, zotero_web_link = (
@@ -932,13 +1006,15 @@ async def search_by_doi(doi: str) -> dict:
             "zotero_web_link": zotero_web_link,
         }
 
+    except ToolError:
+        raise
     except Exception as e:
         logger.error(f"DOI search error: {e}", exc_info=True)
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
 
-@mcp.tool()
-async def search_by_citation_key(citation_key: str) -> dict:
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def search_by_citation_key(citation_key: str) -> CitationKeySearchOutput:
     """Search for an item by BetterBibTeX citation key (exact match).
 
     Args:
@@ -949,14 +1025,14 @@ async def search_by_citation_key(citation_key: str) -> dict:
     """
     # Check if ChromaDB is ready
     if error_response := _check_chromadb_ready():
-        return error_response
+        raise ToolError(error_response["error"])
 
     try:
         coll = get_collection()
         metadata = await search_by_citation_key_async(coll, citation_key)
 
         if not metadata:
-            return {"error": f"No item found with citation key: {citation_key}"}
+            raise ToolError(f"No item found with citation key: {citation_key}")
 
         citation, doi_or_url, uri, zotero_key, cit_key, zotero_web_link = (
             extract_citation_metadata(metadata)
@@ -976,9 +1052,11 @@ async def search_by_citation_key(citation_key: str) -> dict:
             "zotero_web_link": zotero_web_link,
         }
 
+    except ToolError:
+        raise
     except Exception as e:
         logger.error(f"Citation key search error: {e}", exc_info=True)
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
 
 # ── Write tools (Zotero write API) ────────────────────────────────────────────
@@ -993,7 +1071,7 @@ def _get_writer():
     return ZoteroWriter()
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 async def create_item(
     item_type: str,
     title: str,
@@ -1007,7 +1085,7 @@ async def create_item(
     collection_key: Optional[str] = None,
     incoming_tag: Optional[str] = None,
     dedupe: bool = True,
-) -> dict:
+) -> CreateItemOutput:
     """Create a new item in the Zotero library.
 
     If dedupe=True and doi is provided, checks for existing item first and
@@ -1038,7 +1116,7 @@ async def create_item(
         loop = asyncio.get_event_loop()
         writer = await loop.run_in_executor(None, _get_writer)
     except ValueError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
     metadata: dict = {"title": title, "creators": creators}
     if year:
@@ -1068,8 +1146,8 @@ async def create_item(
     )
 
 
-@mcp.tool()
-async def add_tags(item_key: str, tags: list[str]) -> dict:
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+async def add_tags(item_key: str, tags: list[str]) -> AddTagsOutput:
     """Add tags to an existing Zotero item. Idempotent — skips tags already present.
 
     Args:
@@ -1084,15 +1162,15 @@ async def add_tags(item_key: str, tags: list[str]) -> dict:
     try:
         writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
     except ValueError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
     return await asyncio.get_event_loop().run_in_executor(
         None, lambda: writer.add_tags(item_key, tags)
     )
 
 
-@mcp.tool()
-async def add_note(item_key: str, note_content: str) -> dict:
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+async def add_note(item_key: str, note_content: str) -> AddNoteOutput:
     """Add a note to a Zotero item. Converts plain text to HTML.
 
     Checks for an exact duplicate note before creating — safe to call repeatedly.
@@ -1109,7 +1187,7 @@ async def add_note(item_key: str, note_content: str) -> dict:
     try:
         writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
     except ValueError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
     # Convert plain text to minimal HTML, preserving newlines as line breaks
     note_html = (
@@ -1125,8 +1203,10 @@ async def add_note(item_key: str, note_content: str) -> dict:
     )
 
 
-@mcp.tool()
-async def link_attachment(item_key: str, url: str, title: str = "PDF") -> dict:
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+async def link_attachment(
+    item_key: str, url: str, title: str = "PDF"
+) -> LinkAttachmentOutput:
     """Link a URL as an attachment to a Zotero item (linked URL type, no upload).
 
     Args:
@@ -1142,17 +1222,17 @@ async def link_attachment(item_key: str, url: str, title: str = "PDF") -> dict:
     try:
         writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
     except ValueError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
     return await asyncio.get_event_loop().run_in_executor(
         None, lambda: writer.add_attachment_from_url(item_key, url, title)
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 async def import_attachment(
     item_key: str, url: str, title: str = "Full Text PDF"
-) -> dict:
+) -> ImportAttachmentOutput:
     """Download a PDF and upload it as a STORED (imported_file) attachment.
 
     Unlike link_attachment (which only stores a URL link), this uploads the actual
@@ -1177,23 +1257,23 @@ async def import_attachment(
     try:
         writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
     except ValueError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
     try:
         return await asyncio.get_event_loop().run_in_executor(
             None, lambda: writer.add_stored_attachment_from_url(item_key, url, title)
         )
     except Exception as e:
-        return {"error": str(e), "item_key": item_key, "url": url}
+        raise ToolError(f"{e} (item_key={item_key}, url={url})") from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
 async def resolve_and_create(
     identifier: str,
     incoming_tag: str = "incoming/tja-2026-06",
     collection_key: Optional[str] = None,
     store_pdf: bool = True,
-) -> dict:
+) -> ResolveAndCreateOutput:
     """One-shot: resolve a paper identifier (DOI or arXiv ID) to metadata + PDF,
     then create the Zotero item and link the PDF attachment if a free PDF is found.
 
@@ -1230,7 +1310,7 @@ async def resolve_and_create(
     try:
         paper = await resolve_paper(identifier)
     except Exception as e:
-        return {"error": f"Failed to resolve paper: {e}", "identifier": identifier}
+        raise ToolError(f"Failed to resolve paper {identifier}: {e}") from e
 
     # Build creators list for Zotero
     creators: list[dict] = []
@@ -1468,6 +1548,8 @@ def main(cfg: DictConfig) -> None:
     """Entry point - loads config and runs async pipeline."""
     global conf
     conf = cfg
+
+    configure_tracing()
 
     # Default to stdio for MCP; allow opting into HTTP via env for local debugging
     transport = os.getenv("MCP_TRANSPORT", "stdio").lower()

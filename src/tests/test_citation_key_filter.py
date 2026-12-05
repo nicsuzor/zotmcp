@@ -347,8 +347,8 @@ class TestSearchMCPToolCitationKeys:
                     },
                 )
 
-        assert "error" not in response.data
-        assert response.data["total_results"] == 1
-        assert [r["citation_key"] for r in response.data["results"]] == [
+        assert not response.is_error
+        assert response.data.total_results == 1
+        assert [r.citation_key for r in response.data.results] == [
             "suzor2019lawless"
         ]

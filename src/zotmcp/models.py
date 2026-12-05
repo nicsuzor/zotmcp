@@ -1,7 +1,7 @@
-"""Pydantic models for Zotero library items and research results."""
+"""Pydantic models for Zotero library items, research results, and MCP tool outputs."""
 
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Any, Optional
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ZoteroReference(BaseModel):
@@ -79,3 +79,210 @@ class ResearchResult(BaseModel):
             parts.append("*No references found for this query.*")
 
         return "\n".join(parts)
+
+
+class SearchResultItem(BaseModel):
+    """Formatted Zotero search result item."""
+
+    title: Optional[str] = None
+    citation: str
+    doi_or_url: Optional[str] = None
+    uri: Optional[str] = None
+    zotero_key: Optional[str] = None
+    citation_key: Optional[str] = None
+    zotero_link: Optional[str] = None
+    zotero_web_link: Optional[str] = None
+    excerpt: Optional[str] = None
+    semantic_score: Optional[float] = None
+    fuzzy_score: Optional[float] = None
+    combined_score: Optional[float] = None
+    matched_field: Optional[str] = None
+    authors: Optional[Any] = None
+
+
+class SearchOutput(BaseModel):
+    """Output of the ``search`` tool."""
+
+    query: str
+    search_mode: str
+    total_results: int
+    results: list[SearchResultItem]
+
+
+class AuthorSearchOutput(BaseModel):
+    """Output of the ``search_library_by_author`` tool."""
+
+    author_query: str
+    total_results: int
+    results: list[SearchResultItem]
+
+
+class ItemOutput(BaseModel):
+    """Output of the ``get_item`` tool."""
+
+    citation: str
+    title: Optional[str] = None
+    item_type: Optional[str] = None
+    doi: Optional[str] = None
+    url: Optional[str] = None
+    abstract: Optional[str] = None
+    zotero_link: Optional[str] = None
+    zotero_key: Optional[str] = None
+    citation_key: Optional[str] = None
+    zotero_web_link: Optional[str] = None
+    full_text_preview: str
+    full_text_file: str
+    full_text_size_bytes: int
+    chunk_count: int
+
+
+class SimilarItem(BaseModel):
+    """A single similar Zotero item."""
+
+    item_key: str
+    citation: str
+    similarity: float
+    doi_or_url: Optional[str] = None
+    uri: Optional[str] = None
+    zotero_key: Optional[str] = None
+    citation_key: Optional[str] = None
+    zotero_link: Optional[str] = None
+    zotero_web_link: Optional[str] = None
+
+
+class SimilarItemsOutput(BaseModel):
+    """Output of the ``get_similar_items`` tool."""
+
+    source_item: str
+    similar_items: list[SimilarItem]
+
+
+class VersionInfoOutput(BaseModel):
+    """Output of the ``get_version_info`` tool."""
+
+    zotmcp: str
+    buttermilk: str
+    fastmcp: str
+    chromadb: str
+
+
+class CollectionInfoOutput(BaseModel):
+    """Output of the ``get_collection_info`` tool."""
+
+    collection_name: str
+    total_chunks: int
+    estimated_unique_items: int
+    sample_item_types: dict[str, int]
+    embedding_model: str
+    dimensions: int
+
+
+class OpenAlexPaperSummary(BaseModel):
+    """Lean OpenAlex paper summary (supports optional ``fields`` extras)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: Optional[str] = None
+    doi: Optional[str] = None
+    title: Optional[str] = None
+    year: Optional[int] = None
+    cited_by_count: Optional[int] = None
+    authors: Optional[list[str]] = None
+    venue: Optional[str] = None
+    is_oa: Optional[bool] = None
+    has_oa_pdf: Optional[bool] = None
+    topics: Optional[list[Any]] = None
+    n_referenced_works: Optional[int] = None
+    abstract_snippet: Optional[str] = None
+
+
+class OpenAlexPaperDetails(BaseModel):
+    """Full OpenAlex paper record."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: Optional[str] = None
+    doi: Optional[str] = None
+    title: Optional[str] = None
+    publication_year: Optional[int] = None
+    cited_by_count: Optional[int] = None
+    abstract: Optional[str] = None
+
+
+class DoiSearchOutput(BaseModel):
+    """Output of the ``search_by_doi`` tool."""
+
+    citation: str
+    doi: Optional[str] = None
+    uri: Optional[str] = None
+    zotero_key: Optional[str] = None
+    citation_key: Optional[str] = None
+    zotero_link: Optional[str] = None
+    zotero_web_link: Optional[str] = None
+
+
+class CitationKeySearchOutput(BaseModel):
+    """Output of the ``search_by_citation_key`` tool."""
+
+    citation: str
+    citation_key: Optional[str] = None
+    doi_or_url: Optional[str] = None
+    uri: Optional[str] = None
+    zotero_key: Optional[str] = None
+    zotero_link: Optional[str] = None
+    zotero_web_link: Optional[str] = None
+
+
+class CreateItemOutput(BaseModel):
+    """Output of the ``create_item`` tool."""
+
+    item_key: str
+    created: bool
+    existing_key: Optional[str] = None
+
+
+class AddTagsOutput(BaseModel):
+    """Output of the ``add_tags`` tool."""
+
+    ok: bool
+    tags_added: int
+    tags_skipped: int
+
+
+class AddNoteOutput(BaseModel):
+    """Output of the ``add_note`` tool."""
+
+    note_key: str
+    created: bool
+
+
+class LinkAttachmentOutput(BaseModel):
+    """Output of the ``link_attachment`` tool."""
+
+    attachment_key: str
+
+
+class ImportAttachmentOutput(BaseModel):
+    """Output of the ``import_attachment`` tool."""
+
+    attachment_key: str
+    created: bool
+    stored: bool
+    bytes: Optional[int] = None
+    content_type: str
+
+
+class ResolveAndCreateOutput(BaseModel):
+    """Output of the ``resolve_and_create`` tool."""
+
+    model_config = ConfigDict(extra="allow")
+
+    item_key: Optional[str] = None
+    created: Optional[bool] = None
+    existing_key: Optional[str] = None
+    pdf_url: Optional[str] = None
+    pdf_source: Optional[str] = None
+    title: Optional[str] = None
+    pdf_attachment: Optional[str] = None
+    error: Optional[str] = None
+    resolved: Optional[bool] = None
