@@ -263,6 +263,20 @@ class GetItemLiveOutput(BaseModel):
     error: Optional[str] = None
 
 
+class GetFulltextLiveOutput(BaseModel):
+    """Output of the ``get_fulltext_live`` tool (attachment fulltext from the Zotero API)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    attachment_key: str
+    indexed: bool
+    content: Optional[str] = None
+    indexedChars: int
+    totalChars: Optional[int] = None
+    indexedPages: Optional[int] = None
+    totalPages: Optional[int] = None
+
+
 class FindItemsLiveOutput(BaseModel):
     """Output of the ``find_items_live`` tool."""
 

@@ -897,9 +897,41 @@ class ZoteroWriter:
             "bytes": len(content),
             "content_type": "application/pdf",
         }
-        if index_fulltext and success:
+        if index_fulltext and entries:
             out["fulltext"] = self._write_fulltext(attachment_key, content)
         return out
+
+    def read_fulltext(self, attachment_key: str) -> dict:
+        """Read an attachment's indexed full-text content and counts from the Zotero API."""
+        try:
+            data = self._lookup(self._zot.fulltext_item, attachment_key)
+        except ze.ResourceNotFoundError:
+            return {
+                "attachment_key": attachment_key,
+                "indexed": False,
+                "content": None,
+                "indexedChars": 0,
+                "totalChars": None,
+                "indexedPages": None,
+                "totalPages": None,
+            }
+        if not isinstance(data, dict):
+            raise ZoteroWriteError(
+                f"Unexpected fulltext response for {attachment_key}: {type(data).__name__}"
+            )
+        content = data.get("content") or ""
+        indexed_chars = data.get("indexedChars")
+        if indexed_chars is None:
+            indexed_chars = len(content)
+        return {
+            "attachment_key": attachment_key,
+            "indexed": True,
+            "content": content,
+            "indexedChars": indexed_chars,
+            "totalChars": data.get("totalChars"),
+            "indexedPages": data.get("indexedPages"),
+            "totalPages": data.get("totalPages"),
+        }
 
     def _discard_empty_attachment(self, attachment_key: str) -> None:
         """Remove the attachment item THIS call created when its upload failed.
