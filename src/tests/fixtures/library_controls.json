@@ -1,0 +1,617 @@
+[
+ {
+  "key": "WGR3855R",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "What is platform governance?",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Robert",
+     "lastName": "Gorwa"
+    }
+   ],
+   "date": "May 12, 2019",
+   "DOI": "10.1080/1369118X.2019.1573914",
+   "url": "https://doi.org/10.1080/1369118X.2019.1573914",
+   "extra": "",
+   "citationKey": "gorwaWhatPlatformGovernance2019",
+   "volume": "22",
+   "issue": "6",
+   "pages": "854-871",
+   "publisher": "",
+   "publicationTitle": "Information, Communication & Society",
+   "tags": [
+    {
+     "tag": "Facebook",
+     "type": 1
+    },
+    {
+     "tag": "Google",
+     "type": 1
+    },
+    {
+     "tag": "Platform governance",
+     "type": 1
+    },
+    {
+     "tag": "accountability",
+     "type": 1
+    },
+    {
+     "tag": "platform",
+     "type": 1
+    },
+    {
+     "tag": "regulation",
+     "type": 1
+    }
+   ]
+  }
+ },
+ {
+  "key": "RGSPKDPT",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Private Digital Libraries and Orphan Works",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Randal C",
+     "lastName": "Picker"
+    }
+   ],
+   "date": "2012",
+   "DOI": "",
+   "url": "https://heinonline.org/HOL/P?h=hein.journals/berktech27&i=1293",
+   "extra": "",
+   "citationKey": "pickerPrivateDigitalLibraries2012",
+   "volume": "27",
+   "issue": "3",
+   "pages": "1259-1284",
+   "publisher": "",
+   "publicationTitle": "Berkeley Technology Law Journal",
+   "tags": []
+  }
+ },
+ {
+  "key": "J98LKFJQ",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "The liability of Australian online intermediaries",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Kylie M.",
+     "lastName": "Pappalardo"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "Nicolas P.",
+     "lastName": "Suzor"
+    }
+   ],
+   "date": "2018",
+   "DOI": "",
+   "url": "http://www.austlii.edu.au/au/journals/SydLawRw/2018/19.pdf",
+   "extra": "",
+   "citationKey": "pappalardoLiabilityAustralianOnline2018",
+   "volume": "40",
+   "issue": "",
+   "pages": "469-498",
+   "publisher": "",
+   "publicationTitle": "Sydney Law Review",
+   "tags": []
+  }
+ },
+ {
+  "key": "FMS572ZA",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "The New Governors: The People, Rules, and Processes Governing Online Speech",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Kate",
+     "lastName": "Klonick"
+    }
+   ],
+   "date": "2017/03/20",
+   "DOI": "",
+   "url": "https://www.jstor.org/stable/44865879",
+   "extra": "",
+   "citationKey": "klonickNewGovernorsPeople2017",
+   "volume": "131",
+   "issue": "",
+   "pages": "1598-1670",
+   "publisher": "",
+   "publicationTitle": "Harvard Law Review",
+   "tags": [
+    {
+     "tag": "internet intermediaries",
+     "type": 1
+    },
+    {
+     "tag": "internet platforms",
+     "type": 1
+    },
+    {
+     "tag": "online speech",
+     "type": 1
+    },
+    {
+     "tag": "private platforms",
+     "type": 1
+    }
+   ]
+  }
+ },
+ {
+  "key": "Q97Y9XPU",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Content moderation, AI, and the question of scale",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Tarleton",
+     "lastName": "Gillespie"
+    }
+   ],
+   "date": "2020-07-01",
+   "DOI": "10.1177/2053951720943234",
+   "url": "https://doi.org/10.1177/2053951720943234",
+   "extra": "",
+   "citationKey": "gillespieContentModerationAI2020",
+   "volume": "7",
+   "issue": "2",
+   "pages": "2053951720943234",
+   "publisher": "SAGE Publications Ltd",
+   "publicationTitle": "Big Data & Society",
+   "tags": [
+    {
+     "tag": "Artificial intelligence",
+     "type": 1
+    },
+    {
+     "tag": "bias",
+     "type": 1
+    },
+    {
+     "tag": "content moderation",
+     "type": 1
+    },
+    {
+     "tag": "platforms",
+     "type": 1
+    },
+    {
+     "tag": "scale",
+     "type": 1
+    },
+    {
+     "tag": "social media",
+     "type": 1
+    }
+   ]
+  }
+ },
+ {
+  "key": "LW3AGTAA",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Platformisation",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Thomas",
+     "lastName": "Poell"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "David",
+     "lastName": "Nieborg"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "José van",
+     "lastName": "Dijck"
+    }
+   ],
+   "date": "2019/11/29",
+   "DOI": "",
+   "url": "https://policyreview.info/concepts/platformisation",
+   "extra": "",
+   "citationKey": "poellPlatformisation2019",
+   "volume": "8",
+   "issue": "4",
+   "pages": "",
+   "publisher": "",
+   "publicationTitle": "Internet Policy Review",
+   "tags": []
+  }
+ },
+ {
+  "key": "9C3JBNZM",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Digital constitutionalism: a new systematic theorisation",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Edoardo",
+     "lastName": "Celeste"
+    }
+   ],
+   "date": "3 Jan 2019",
+   "DOI": "10.1080/13600869.2019.1562604",
+   "url": "",
+   "extra": "",
+   "citationKey": "celesteDigitalConstitutionalismNew2019",
+   "volume": "33",
+   "issue": "1",
+   "pages": "76-99",
+   "publisher": "",
+   "publicationTitle": "International Review of Law, Computers & Technology",
+   "tags": []
+  }
+ },
+ {
+  "key": "7L4M74Q2",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Digital Constitutionalism: Using the Rule of Law to Evaluate the Legitimacy of Governance by Platforms",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Nicolas",
+     "lastName": "Suzor"
+    }
+   ],
+   "date": "July 1, 2018",
+   "DOI": "10.1177/2056305118787812",
+   "url": "",
+   "extra": "",
+   "citationKey": "suzorDigitalConstitutionalismUsing2018",
+   "volume": "4",
+   "issue": "3",
+   "pages": "1-11",
+   "publisher": "",
+   "publicationTitle": "Social Media + Society",
+   "tags": []
+  }
+ },
+ {
+  "key": "RGBR7U8J",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Digital Constitutionalism: Mapping the Constitutional Response to Digital Technology's Challenges",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Edoardo",
+     "lastName": "Celeste"
+    }
+   ],
+   "date": "2018/07/25",
+   "DOI": "",
+   "url": "https://papers.ssrn.com/abstract=3219905",
+   "extra": "",
+   "citationKey": "celesteDigitalConstitutionalismMapping2018",
+   "volume": "",
+   "issue": "",
+   "pages": "",
+   "publisher": "",
+   "publicationTitle": "",
+   "tags": [
+    {
+     "tag": "Constitutionalisation",
+     "type": 1
+    },
+    {
+     "tag": "Digital Constitutionalism",
+     "type": 1
+    },
+    {
+     "tag": "ICANN",
+     "type": 1
+    },
+    {
+     "tag": "Internet Bills of Rights",
+     "type": 1
+    },
+    {
+     "tag": "Terms of Service",
+     "type": 1
+    }
+   ]
+  }
+ },
+ {
+  "key": "3PARK5SM",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Evaluating the legitimacy of platform governance: A review of research and a shared research agenda",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Nicolas P.",
+     "lastName": "Suzor"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "Tess Van",
+     "lastName": "Geelen"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "Sarah Myers",
+     "lastName": "West"
+    }
+   ],
+   "date": "February 15, 2018",
+   "DOI": "10.1177/1748048518757142",
+   "url": "https://doi.org/10.1177/1748048518757142",
+   "extra": "",
+   "citationKey": "suzorEvaluatingLegitimacyPlatform2018",
+   "volume": "80",
+   "issue": "4",
+   "pages": "385-400",
+   "publisher": "",
+   "publicationTitle": "International Communication Gazette",
+   "tags": []
+  }
+ },
+ {
+  "key": "Z3GPZ838",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Do Not Recommend? Reduction as a Form of Content Moderation",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Tarleton",
+     "lastName": "Gillespie"
+    }
+   ],
+   "date": "2022-07-01",
+   "DOI": "10.1177/20563051221117552",
+   "url": "https://doi.org/10.1177/20563051221117552",
+   "extra": "",
+   "citationKey": "gillespieNotRecommendReduction2022",
+   "volume": "8",
+   "issue": "3",
+   "pages": "1-13",
+   "publisher": "SAGE Publications Ltd",
+   "publicationTitle": "Social Media + Society",
+   "tags": []
+  }
+ },
+ {
+  "key": "69T5RWG6",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "What is a flag for? Social media reporting tools and the vocabulary of complaint",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Kate",
+     "lastName": "Crawford"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "Tarleton",
+     "lastName": "Gillespie"
+    }
+   ],
+   "date": "2014",
+   "DOI": "10.1177/1461444814543163",
+   "url": "https://doi.org/10.1177/14614448145431",
+   "extra": "",
+   "citationKey": "crawfordWhatFlagSocial2014",
+   "volume": "18",
+   "issue": "3",
+   "pages": "410-428",
+   "publisher": "",
+   "publicationTitle": "New Media & Society",
+   "tags": [
+    {
+     "tag": "Community",
+     "type": 1
+    },
+    {
+     "tag": "Twitter",
+     "type": 1
+    },
+    {
+     "tag": "YouTube",
+     "type": 1
+    },
+    {
+     "tag": "flagging",
+     "type": 1
+    },
+    {
+     "tag": "intermediary liability"
+    },
+    {
+     "tag": "norms",
+     "type": 1
+    },
+    {
+     "tag": "platforms",
+     "type": 1
+    },
+    {
+     "tag": "sharing economy"
+    }
+   ]
+  }
+ },
+ {
+  "key": "8RSP2U67",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Platformisation",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Thomas",
+     "lastName": "Poell"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "David",
+     "lastName": "Nieborg"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "José",
+     "lastName": "Van Dijck"
+    }
+   ],
+   "date": "2019-11-29",
+   "DOI": "10.14763/2019.4.1425",
+   "url": "https://policyreview.info/node/1425",
+   "extra": "volume: 8\nissue: 4\nISSN: 2197-6775",
+   "citationKey": "",
+   "volume": "",
+   "issue": "",
+   "pages": "",
+   "publisher": "",
+   "publicationTitle": "Internet Policy Review",
+   "tags": [
+    {
+     "tag": "zotmcp-test-2026-12-05"
+    }
+   ]
+  }
+ },
+ {
+  "key": "PVP43A4D",
+  "data": {
+   "itemType": "book",
+   "title": "Combatting the Code: Regulating Automated Government Decision-Making in Comparative Context",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Yee-Fui",
+     "lastName": "Ng"
+    }
+   ],
+   "date": "2025-03-31",
+   "DOI": "10.1017/9781009599207",
+   "url": "https://www.cambridge.org/core/product/identifier/9781009599207/type/book",
+   "extra": "publisher: Cambridge University Press\nISBN: 9781009599207",
+   "citationKey": "",
+   "ISBN": "",
+   "volume": "",
+   "publisher": "",
+   "tags": [
+    {
+     "tag": "zotmcp-test-2026-12-05"
+    }
+   ]
+  }
+ },
+ {
+  "key": "6KAJ3XHK",
+  "data": {
+   "itemType": "webpage",
+   "title": "Santa Clara Principles on Transparency and Accountability in Content Moderation",
+   "creators": [],
+   "date": "",
+   "DOI": "",
+   "url": "https://santaclaraprinciples.org/",
+   "extra": "",
+   "citationKey": "",
+   "publisher": "",
+   "tags": [
+    {
+     "tag": "zotmcp-test-2026-12-05"
+    }
+   ]
+  }
+ },
+ {
+  "key": "P2HSDP9M",
+  "data": {
+   "itemType": "book",
+   "title": "Where Is Your Body? And Other Essays on Race, Gender, and the Law",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Mari J.",
+     "lastName": "Matsuda"
+    }
+   ],
+   "date": "1996",
+   "DOI": "",
+   "url": "",
+   "extra": "publisher: Beacon Press\nISBN: 9780807043011",
+   "citationKey": "",
+   "ISBN": "",
+   "volume": "",
+   "publisher": "",
+   "tags": [
+    {
+     "tag": "zotmcp-test-2026-12-05"
+    }
+   ]
+  }
+ },
+ {
+  "key": "VVMFA2ZA",
+  "data": {
+   "itemType": "journalArticle",
+   "title": "Regulating Cyber-Racism",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Gail",
+     "lastName": "Mason"
+    },
+    {
+     "creatorType": "author",
+     "firstName": "Natalie",
+     "lastName": "Czapski"
+    }
+   ],
+   "date": "2017",
+   "DOI": "",
+   "url": "https://www.austlii.edu.au/au/journals/MULR/2017/26.html",
+   "extra": "volume: 41\nissue: 1\npages: 284",
+   "citationKey": "",
+   "volume": "",
+   "issue": "",
+   "pages": "",
+   "publisher": "",
+   "publicationTitle": "Melbourne University Law Review",
+   "tags": [
+    {
+     "tag": "zotmcp-test-2026-12-05"
+    }
+   ]
+  }
+ },
+ {
+  "key": "6LBFJGEB",
+  "data": {
+   "itemType": "preprint",
+   "title": "The New Governors: The People, Rules, and Processes Governing Online Speech",
+   "creators": [
+    {
+     "creatorType": "author",
+     "firstName": "Kate",
+     "lastName": "Klonick"
+    }
+   ],
+   "date": "2017-03-20",
+   "DOI": "",
+   "url": "https://papers.ssrn.com/abstract=2937985",
+   "extra": "",
+   "citationKey": "",
+   "tags": []
+  }
+ }
+]

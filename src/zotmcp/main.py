@@ -75,6 +75,7 @@ from zotmcp.models import (  # noqa: E402
     CitationKeySearchOutput,
     CollectionInfoOutput,
     CreateItemOutput,
+    GetItemLiveOutput,
     DoiSearchOutput,
     ImportAttachmentOutput,
     ItemOutput,
@@ -1085,11 +1086,28 @@ async def create_item(
     collection_key: Optional[str] = None,
     incoming_tag: Optional[str] = None,
     dedupe: bool = True,
+    volume: Optional[str] = None,
+    issue: Optional[str] = None,
+    pages: Optional[str] = None,
+    publisher: Optional[str] = None,
+    isbn: Optional[str] = None,
+    edition: Optional[str] = None,
+    place: Optional[str] = None,
+    fields: Optional[dict] = None,
+    tags: Optional[list[str]] = None,
+    set_citation_key: bool = True,
 ) -> CreateItemOutput:
-    """Create a new item in the Zotero library.
+    """Create a new item in the Zotero library, unless it is already there.
 
-    If dedupe=True and doi is provided, checks for existing item first and
-    returns it without creating a duplicate.
+    With dedupe=True (default) the reference is first matched against the library
+    by DOI (including DOIs held in Extra), ISBN, title + first author + year, or
+    URL, so items with no DOI are matched too. Fail-safe: a confident match returns
+    the existing item untouched (nothing created, nothing modified, no tag added);
+    a fuzzy match creates a NEW item tagged ``zotmcp-review/possible-duplicate``
+    with the candidate keys in its Extra; a lookup that cannot complete (timeout) is
+    an error, never a create. The new item gets a native citationKey and is read
+    back from the API before returning.
+
     incoming_tag marks agent-added items for reversible batch deletion.
 
     Args:
@@ -1105,10 +1123,18 @@ async def create_item(
         extra: Extra field content (e.g. "arXiv:2605.29800").
         collection_key: Zotero collection key to add the item to.
         incoming_tag: Tag to mark this as agent-ingested (e.g. "incoming/tja-2026-06").
-        dedupe: If True and doi is provided, checks for existing item first.
+        dedupe: If True (default), run the fail-safe matcher before creating.
+        volume, issue, pages, publisher, isbn, edition, place: structured fields.
+        fields: any other Zotero field by its Zotero name (e.g. {"ISSN": "..."}). A
+            field the item type does not have is kept as a "name: value" line in
+            Extra and listed in ``fields_in_extra``.
+        tags: further tags for the new item.
+        set_citation_key: set a native citationKey (lower-case first-author surname
+            + three title words + year) on the new item.
 
     Returns:
-        {"item_key": str, "created": bool, "existing_key": str | None}
+        {"item_key", "created", "existing_key", "matched_by", "match", "citation_key",
+         "item" (read back from the API), "read_back_mismatches", "fields_in_extra"}
 
     Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
     """
@@ -1131,19 +1157,62 @@ async def create_item(
         metadata["publicationTitle"] = publication_title
     if extra:
         metadata["extra"] = extra
+    structured = {
+        "volume": volume,
+        "issue": issue,
+        "pages": pages,
+        "publisher": publisher,
+        "ISBN": isbn,
+        "edition": edition,
+        "place": place,
+    }
+    all_fields = {**(fields or {}), **{k: v for k, v in structured.items() if v}}
+    if all_fields:
+        metadata["fields"] = all_fields
 
-    dedupe_by = "doi" if (dedupe and doi) else "none"
+    try:
+        return await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: writer.create_item(
+                item_type=item_type,
+                metadata=metadata,
+                collection_key=collection_key,
+                dedupe_by="match" if dedupe else "none",
+                incoming_tag=incoming_tag,
+                tags=tags,
+                set_citation_key=set_citation_key,
+            ),
+        )
+    except Exception as e:
+        raise ToolError(str(e)) from e
 
-    return await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: writer.create_item(
-            item_type=item_type,
-            metadata=metadata,
-            collection_key=collection_key,
-            dedupe_by=dedupe_by,
-            incoming_tag=incoming_tag,
-        ),
-    )
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_item_live(item_key: str) -> GetItemLiveOutput:
+    """Read an item and its child attachments straight from the Zotero API.
+
+    Unlike get_item/search (which read the local vector cache and cannot see items
+    added since the last sync) this always reflects the library now. Use it to
+    verify what create_item / import_attachment just wrote: citationKey, tags, and
+    whether a child attachment is a stored file (linkMode imported_file) or a link.
+
+    Returns:
+        item summary (key, version, itemType, title, creators, date, DOI, citationKey,
+        tags, ...) plus "children": [{key, itemType, title, linkMode, contentType,
+        filename, md5}].
+
+    Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
+    """
+    try:
+        writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+    try:
+        return await asyncio.get_event_loop().run_in_executor(
+            None, lambda: writer.read_item(item_key)
+        )
+    except Exception as e:
+        raise ToolError(f"{e} (item_key={item_key})") from e
 
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
@@ -1363,7 +1432,7 @@ async def resolve_and_create(
             item_type=paper.item_type,
             metadata=metadata,
             collection_key=collection_key,
-            dedupe_by="doi" if paper.doi else "none",
+            dedupe_by="match",
             incoming_tag=incoming_tag,
         ),
     )
@@ -1374,7 +1443,11 @@ async def resolve_and_create(
     # text-extracts → full-text searchable). Fall back to a linked_url attachment
     # if storing fails, so the reference is never lost.
     pdf_attachment = "none"
-    if paper.pdf_url:
+    if paper.pdf_url and not result["created"]:
+        # Fail-safe: the reference is already in the library; do not touch that item.
+        # The caller can attach deliberately with import_attachment/link_attachment.
+        pdf_attachment = "skipped_existing_item"
+    elif paper.pdf_url:
         loop = asyncio.get_event_loop()
         if store_pdf:
             try:
@@ -1410,6 +1483,10 @@ async def resolve_and_create(
         "pdf_source": paper.pdf_source,
         "title": paper.title,
         "pdf_attachment": pdf_attachment,
+        "matched_by": result.get("matched_by"),
+        "citation_key": result.get("citation_key"),
+        "item": result.get("item"),
+        "review_keys": result.get("review_keys"),
     }
 
 

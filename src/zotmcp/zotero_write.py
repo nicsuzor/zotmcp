@@ -8,6 +8,7 @@ Requires env vars:
     ZOTERO_LIBRARY_ID — Numeric group/user library ID
     ZOTERO_LIBRARY_TYPE — "group" (default) or "user"
 """
+
 from __future__ import annotations
 
 import logging
@@ -21,10 +22,31 @@ from typing import Optional
 import httpx
 from pyzotero import zotero
 
+from zotmcp.citekey import make_citation_key
+from zotmcp.matching import (
+    REVIEW_TAG,
+    MatchDecision,
+    decide,
+    first_author_surname,
+    normalize_doi,
+    normalize_title,
+    year_of,
+)
+
 logger = logging.getLogger(__name__)
 
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_BACKOFF_BASE = 2  # seconds
+
+# The group library is large and Zotero's search is slow and uneven (a single
+# items(q=...) call has taken 28s while the next took 1s), so reads get a long
+# timeout and are retried on timeout. After the last attempt the lookup RAISES:
+# the writer never falls back to creating an item without a completed match check.
+ZOTERO_TIMEOUT = float(os.environ.get("ZOTMCP_ZOTERO_TIMEOUT", "90"))
+LOOKUP_ATTEMPTS = 3
+LOOKUP_BACKOFF = 2.0  # seconds, doubled each retry
+CANDIDATE_LIMIT = 50
+CANDIDATE_PAGES = 4  # up to 200 candidates per query
 
 # PDF download tuning. arXiv/Unpaywall/publisher hosts often require a UA and
 # redirect-following; a generous timeout covers large scanned PDFs.
@@ -52,19 +74,8 @@ def _safe_pdf_filename(title: str) -> str:
 
 
 def _normalize_doi(doi: str) -> str:
-    """Strip URL prefix and lowercase DOI for comparison.
-
-    Examples:
-        "https://doi.org/10.1234/TEST" → "10.1234/test"
-        "doi:10.1234/test"             → "10.1234/test"
-        "10.1234/test"                 → "10.1234/test"
-    """
-    doi = doi.strip()
-    for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
-        if doi.lower().startswith(prefix):
-            doi = doi[len(prefix):]
-            break
-    return doi.lower()
+    """Strip URL prefix and lowercase DOI for comparison (see matching.normalize_doi)."""
+    return normalize_doi(doi)
 
 
 class ZoteroWriteError(Exception):
@@ -87,6 +98,10 @@ class ZoteroWriter:
             raise ValueError("ZOTERO_LIBRARY_ID environment variable is required")
         library_type = os.environ.get("ZOTERO_LIBRARY_TYPE", "group")
         self._zot = zotero.Zotero(library_id, library_type, api_key)
+        # pyzotero passes its module-level `timeout` explicitly on every GET, which
+        # overrides the client's own; set both.
+        zotero.timeout = ZOTERO_TIMEOUT
+        self._zot.client.timeout = httpx.Timeout(ZOTERO_TIMEOUT)
 
     def _retry_on_rate_limit(self, fn, *args, **kwargs):
         """Call fn with exponential backoff on HTTP 429 responses."""
@@ -117,89 +132,253 @@ class ZoteroWriter:
             raise ZoteroWriteError(f"Item {item_key} not found")
         return items[0]["version"]
 
-    def find_by_doi(self, doi: str) -> Optional[dict]:
-        """Search for an existing item by DOI. Returns Zotero item dict or None.
+    def _lookup(self, fn, *args, **kwargs):
+        """Read call with rate-limit backoff and timeout retry; raises if it never completes.
 
-        Uses a broad pyzotero search on the normalised DOI, then exact-matches
-        the DOI field to filter out false positives from the text search.
+        A timeout is not "no match": after LOOKUP_ATTEMPTS the error propagates so the
+        caller cannot proceed to a write on an unfinished duplicate check.
         """
-        normalized = _normalize_doi(doi)
-        results = self._retry_on_rate_limit(
-            self._zot.items, q=normalized, itemType="-attachment"
+        delay = LOOKUP_BACKOFF
+        for attempt in range(1, LOOKUP_ATTEMPTS + 1):
+            try:
+                return self._retry_on_rate_limit(fn, *args, **kwargs)
+            except httpx.TimeoutException as e:
+                logger.warning(
+                    f"Zotero lookup timed out (attempt {attempt}/{LOOKUP_ATTEMPTS}): {e!r}"
+                )
+                if attempt == LOOKUP_ATTEMPTS:
+                    raise ZoteroWriteError(
+                        f"Zotero lookup timed out {LOOKUP_ATTEMPTS} times "
+                        f"({ZOTERO_TIMEOUT:.0f}s each); refusing to continue without "
+                        "a completed duplicate check"
+                    ) from e
+                time.sleep(delay)
+                delay *= 2
+
+    def find_candidates(self, metadata: dict) -> list[dict]:
+        """Fetch library items that could be the incoming reference.
+
+        Three queries, unioned by key: the DOI over all fields (finds DOIs held in
+        Extra), the leading title words, and first-author surname + year. Any query
+        that cannot complete raises (see ``_lookup``).
+        """
+        queries: list[dict] = []
+        doi = normalize_doi(metadata.get("doi", "") or "")
+        if doi:
+            queries.append({"q": doi, "qmode": "everything"})
+        tokens = normalize_title(metadata.get("title", "") or "").split()[:7]
+        if tokens:
+            queries.append({"q": " ".join(tokens)})
+        author = first_author_surname(metadata.get("creators"))
+        year = year_of(metadata.get("date", "") or "")
+        if author and year:
+            queries.append({"q": f"{author} {year}"})
+
+        found: dict[str, dict] = {}
+        for kw in queries:
+            for start in range(0, CANDIDATE_PAGES * CANDIDATE_LIMIT, CANDIDATE_LIMIT):
+                page = (
+                    self._lookup(
+                        self._zot.items,
+                        itemType="-attachment",
+                        limit=CANDIDATE_LIMIT,
+                        start=start,
+                        **kw,
+                    )
+                    or []
+                )
+                for item in page:
+                    found.setdefault(item["key"], item)
+                if len(page) < CANDIDATE_LIMIT:
+                    break
+        return list(found.values())
+
+    def match_reference(self, metadata: dict) -> tuple[MatchDecision, list[dict]]:
+        """Run the fail-safe matcher (see ``zotmcp.matching``) against live candidates."""
+        candidates = self.find_candidates(metadata)
+        incoming = {
+            "title": metadata.get("title", ""),
+            "creators": metadata.get("creators"),
+            "date": metadata.get("date", ""),
+            "doi": metadata.get("doi", ""),
+            "isbn": (metadata.get("fields") or {}).get("ISBN", ""),
+            "url": metadata.get("url", ""),
+            "itemType": metadata.get("itemType", ""),
+        }
+        return decide(incoming, candidates), candidates
+
+    def read_item(self, item_key: str) -> dict:
+        """Read an item (and its children) straight from the Zotero API.
+
+        Unlike the search/get_item tools this never touches the local vector cache,
+        so an item created a moment ago is visible.
+        """
+        item = self._lookup(self._zot.item, item_key)
+        if not item or "data" not in item:
+            raise ZoteroWriteError(f"Item {item_key} not found")
+        children = self._lookup(self._zot.children, item_key) or []
+        return {
+            **self._summarise(item),
+            "children": [
+                {
+                    "key": c.get("key"),
+                    "itemType": c["data"].get("itemType"),
+                    "title": c["data"].get("title", ""),
+                    "linkMode": c["data"].get("linkMode"),
+                    "contentType": c["data"].get("contentType"),
+                    "filename": c["data"].get("filename"),
+                    "md5": c["data"].get("md5"),
+                }
+                for c in children
+            ],
+        }
+
+    @staticmethod
+    def _summarise(item: dict) -> dict:
+        d = item.get("data", {})
+        keep = (
+            "itemType",
+            "title",
+            "creators",
+            "date",
+            "DOI",
+            "ISBN",
+            "url",
+            "citationKey",
+            "volume",
+            "issue",
+            "pages",
+            "publisher",
+            "publicationTitle",
+            "edition",
+            "extra",
+            "collections",
         )
-        for item in results:
-            data = item.get("data", {})
-            item_doi = data.get("DOI", "")
-            if item_doi and _normalize_doi(item_doi) == normalized:
-                return item
-        return None
+        out = {
+            "key": item.get("key") or d.get("key"),
+            "version": item.get("version") or d.get("version"),
+        }
+        out.update({k: d[k] for k in keep if k in d})
+        out["tags"] = [t["tag"] for t in d.get("tags", [])]
+        return out
 
     def create_item(
         self,
         item_type: str,
         metadata: dict,
         collection_key: Optional[str] = None,
-        dedupe_by: str = "doi",
+        dedupe_by: str = "match",
         incoming_tag: Optional[str] = None,
+        tags: Optional[list[str]] = None,
+        set_citation_key: bool = True,
     ) -> dict:
-        """Create a new Zotero item.
+        """Create a new Zotero item, unless the reference is already in the library.
 
         Args:
             item_type: Zotero item type, e.g. "journalArticle", "preprint".
-            metadata: Dict with keys: title, creators, date, doi, url,
-                      abstractNote, publicationTitle, extra.
+            metadata: title, creators, date, doi, url, abstractNote, publicationTitle,
+                extra, and ``fields``: any other Zotero field by its Zotero name
+                (volume, issue, pages, publisher, ISBN, edition, place, ...). A field
+                the item type lacks is kept as a ``name: value`` line in Extra.
             collection_key: Zotero collection key to add the item to.
-            dedupe_by: "doi" to check for existing item by DOI before creating;
-                       "none" to always create.
+            dedupe_by: "match" (default) runs the fail-safe matcher in
+                ``zotmcp.matching`` before writing; "none" always creates.
             incoming_tag: Tag added to mark agent-ingested items.
+            tags: Further tags for the new item.
+            set_citation_key: Set a native citationKey on the new item.
+
+        Fail-safe: an existing item is NEVER modified or merged. A confident match
+        returns that item untouched (no tag added, no field changed). A fuzzy match
+        creates a new item tagged ``zotmcp-review/possible-duplicate`` whose Extra
+        names the candidate keys. A lookup that cannot complete raises.
 
         Returns:
-            {"item_key": str, "created": bool, "existing_key": str | None}
+            {"item_key", "created", "existing_key", "matched_by", "match", "item"...}
+            ``item`` is the record read back from the API after creation.
         """
-        # Dedup check
-        if dedupe_by == "doi" and metadata.get("doi"):
-            existing = self.find_by_doi(metadata["doi"])
-            if existing:
-                existing_key = existing["key"]
+        if dedupe_by == "match" and not (metadata.get("title") or metadata.get("doi")):
+            raise ZoteroWriteError(
+                "Cannot run the duplicate check without a title or DOI"
+            )
+        decision: Optional[MatchDecision] = None
+        candidates: list[dict] = []
+        if dedupe_by == "match":
+            decision, candidates = self.match_reference(
+                {**metadata, "itemType": item_type}
+            )
+            if decision.status == "match":
                 logger.info(
-                    f"Item already exists with key {existing_key}, skipping create"
+                    f"Reference already in library as {decision.key} "
+                    f"(rule {decision.rule}); not creating, not modifying"
                 )
-                if incoming_tag:
-                    self.add_tags(existing_key, [incoming_tag])
                 return {
-                    "item_key": existing_key,
+                    "item_key": decision.key,
                     "created": False,
-                    "existing_key": existing_key,
+                    "existing_key": decision.key,
+                    "matched_by": decision.rule,
+                    "match": decision.as_dict(),
                 }
+        elif dedupe_by != "none":
+            raise ZoteroWriteError(
+                f"Unknown dedupe_by {dedupe_by!r}; use 'match' or 'none'"
+            )
 
-        # Build from pyzotero template
         template = self._retry_on_rate_limit(self._zot.item_template, item_type)
 
         # Fill in standard fields (only set if the template has the field)
-        if "title" in template and "title" in metadata:
-            template["title"] = metadata["title"]
-        if "creators" in template and "creators" in metadata:
-            template["creators"] = metadata["creators"]
-        if "date" in template and "date" in metadata:
-            template["date"] = metadata["date"]
-        if "DOI" in template and "doi" in metadata:
-            template["DOI"] = metadata["doi"]
-        if "url" in template and "url" in metadata:
-            template["url"] = metadata["url"]
-        if "abstractNote" in template and "abstractNote" in metadata:
-            template["abstractNote"] = metadata["abstractNote"]
-        if "publicationTitle" in template and "publicationTitle" in metadata:
-            template["publicationTitle"] = metadata["publicationTitle"]
-        if "extra" in template and "extra" in metadata:
-            template["extra"] = metadata["extra"]
+        for tkey, mkey in (
+            ("title", "title"),
+            ("creators", "creators"),
+            ("date", "date"),
+            ("DOI", "doi"),
+            ("url", "url"),
+            ("abstractNote", "abstractNote"),
+            ("publicationTitle", "publicationTitle"),
+        ):
+            if tkey in template and mkey in metadata:
+                template[tkey] = metadata[mkey]
 
-        # Tags
-        tags = list(template.get("tags", []))
-        if incoming_tag:
-            tags.append({"tag": incoming_tag})
-        template["tags"] = tags
+        extra_lines = [
+            ln for ln in str(metadata.get("extra", "") or "").splitlines() if ln.strip()
+        ]
+        in_extra: list[str] = []
+        for name, value in (metadata.get("fields") or {}).items():
+            if value in (None, ""):
+                continue
+            if name in template:
+                template[name] = value
+            else:
+                extra_lines.append(f"{name}: {value}")
+                in_extra.append(name)
+        if decision is not None and decision.status == "review":
+            extra_lines.append(
+                "possible-duplicate-of: " + " ".join(decision.review_keys)
+            )
+        if "extra" in template and extra_lines:
+            template["extra"] = "\n".join(extra_lines)
 
-        # Collection
+        citation_key = ""
+        if set_citation_key and "citationKey" in template:
+            citation_key = make_citation_key(
+                metadata.get("creators"),
+                metadata.get("title", ""),
+                metadata.get("date", ""),
+            )
+            taken = {c.get("data", {}).get("citationKey") for c in candidates}
+            base, n = citation_key, 0
+            while citation_key and citation_key in taken:
+                n += 1
+                citation_key = f"{base}{chr(96 + n)}" if n <= 26 else f"{base}{n}"
+            template["citationKey"] = citation_key
+
+        new_tags = list(template.get("tags", []))
+        for t in [incoming_tag, *(tags or [])]:
+            if t and {"tag": t} not in new_tags:
+                new_tags.append({"tag": t})
+        if decision is not None and decision.status == "review":
+            new_tags.append({"tag": REVIEW_TAG})
+        template["tags"] = new_tags
+
         if collection_key:
             template["collections"] = [collection_key]
 
@@ -210,7 +389,46 @@ class ZoteroWriter:
             raise ZoteroWriteError(f"Failed to create item: {failed}")
         item_key = list(success.values())[0]
         logger.info(f"Created Zotero item {item_key} (type={item_type})")
-        return {"item_key": item_key, "created": True, "existing_key": None}
+
+        out: dict = {
+            "item_key": item_key,
+            "created": True,
+            "existing_key": None,
+            "citation_key": citation_key or None,
+            "fields_in_extra": in_extra,
+        }
+        if decision is not None:
+            out["match"] = decision.as_dict()
+            if decision.status == "review":
+                out["review_keys"] = decision.review_keys
+        out.update(self._read_back(item_key, template))
+        return out
+
+    def _read_back(self, item_key: str, sent: dict) -> dict:
+        """Read the new item back from the API and report any field that did not stick."""
+        try:
+            item = self._lookup(self._zot.item, item_key)
+            summary = self._summarise(item)
+        except Exception as e:  # report, never hide, and never undo the create
+            return {"read_back": False, "read_back_error": str(e)}
+        mismatches = [
+            f
+            for f in (
+                "title",
+                "date",
+                "DOI",
+                "url",
+                "citationKey",
+                "volume",
+                "issue",
+                "pages",
+                "publisher",
+                "ISBN",
+                "edition",
+            )
+            if sent.get(f) and summary.get(f) != sent[f]
+        ]
+        return {"read_back": True, "item": summary, "read_back_mismatches": mismatches}
 
     def update_item(
         self, item_key: str, patch: dict, version: Optional[int] = None
@@ -330,9 +548,7 @@ class ZoteroWriter:
         result = self._retry_on_rate_limit(self._zot.create_items, [template])
         success = result.get("success", {})
         if not success:
-            raise ZoteroWriteError(
-                f"Failed to create note: {result.get('failed', {})}"
-            )
+            raise ZoteroWriteError(f"Failed to create note: {result.get('failed', {})}")
         note_key = list(success.values())[0]
         return {"note_key": note_key, "created": True}
 
@@ -383,6 +599,9 @@ class ZoteroWriter:
                 data.get("itemType") == "attachment"
                 and str(data.get("linkMode", "")).startswith("imported")
                 and data.get("title") == title
+                and data.get(
+                    "md5"
+                )  # an empty shell from a failed upload is not a stored file
             ):
                 return child["key"]
         return None
@@ -465,23 +684,59 @@ class ZoteroWriter:
         content = self._download_pdf(url, timeout)
 
         tmpdir = tempfile.mkdtemp(prefix="zotmcp-pdf-")
+        attachment_key: Optional[str] = None
         try:
-            path = os.path.join(tmpdir, _safe_pdf_filename(title))
-            with open(path, "wb") as fh:
+            filename = _safe_pdf_filename(title)
+            with open(os.path.join(tmpdir, filename), "wb") as fh:
                 fh.write(content)
 
-            # attachment_both lets us set a clean title independent of the path.
-            # Returns {"success": [...], "failure": [...], "unchanged": [...]}
-            # where each entry is the attachment item dict carrying "key".
-            result = self._retry_on_rate_limit(
-                self._zot.attachment_both, [(title, path)], item_key
+            # Two explicit steps so a rejection carries Zotero's own reason.
+            # (pyzotero's attachment_both folds a rejected create into an opaque
+            # "failure" entry; the cause of the 2026-12-05 failures was a 400
+            # "Stored-file filename ... cannot contain a directory path" because the
+            # full temp path was sent as the item's filename field.)
+            # 1. create the attachment item; ``filename`` is a bare basename.
+            template = self._retry_on_rate_limit(
+                self._zot.item_template, "attachment", linkmode="imported_file"
             )
+            template.update(
+                {
+                    "title": title,
+                    "filename": filename,
+                    "contentType": "application/pdf",
+                    "parentItem": item_key,
+                }
+            )
+            created = self._retry_on_rate_limit(self._zot.create_items, [template])
+            made = created.get("success", {})
+            if not made:
+                raise ZoteroWriteError(
+                    f"Zotero rejected the attachment item: {created.get('failed', {})}"
+                )
+            attachment_key = list(made.values())[0]
+
+            # 2. upload the bytes; basedir resolves the bare filename.
+            try:
+                result = self._retry_on_rate_limit(
+                    self._zot.upload_attachments,
+                    [{"key": attachment_key, "filename": filename}],
+                    parentid=None,
+                    basedir=tmpdir,
+                )
+            except Exception as e:
+                raise ZoteroWriteError(
+                    f"Zotero file upload failed for attachment {attachment_key}: {e}"
+                ) from e
+            if result.get("failure"):
+                raise ZoteroWriteError(
+                    f"Failed to upload stored attachment: {result['failure']}"
+                )
+        except Exception:
+            if attachment_key:
+                self._discard_empty_attachment(attachment_key)
+            raise
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-
-        failure = result.get("failure") or []
-        if failure:
-            raise ZoteroWriteError(f"Failed to upload stored attachment: {failure}")
 
         success = result.get("success") or []
         unchanged = result.get("unchanged") or []
@@ -490,7 +745,7 @@ class ZoteroWriter:
             raise ZoteroWriteError(
                 f"Stored attachment upload returned no item for {item_key}: {result}"
             )
-        attachment_key = entries[0].get("key")
+        attachment_key = entries[0].get("key", attachment_key)
         logger.info(
             f"Stored PDF attachment {attachment_key} ({len(content)} bytes) "
             f"on {item_key}"
@@ -502,3 +757,18 @@ class ZoteroWriter:
             "bytes": len(content),
             "content_type": "application/pdf",
         }
+
+    def _discard_empty_attachment(self, attachment_key: str) -> None:
+        """Remove the attachment item THIS call created when its upload failed.
+
+        Only ever called with a key created moments earlier in the same call, so a
+        failed upload does not leave an empty imported_file shell on the parent.
+        """
+        try:
+            item = self._retry_on_rate_limit(self._zot.item, attachment_key)
+            self._retry_on_rate_limit(self._zot.delete_item, item)
+            logger.info(
+                f"Removed empty attachment {attachment_key} after failed upload"
+            )
+        except Exception as e:
+            logger.warning(f"Could not remove empty attachment {attachment_key}: {e}")

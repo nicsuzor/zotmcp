@@ -34,6 +34,7 @@ READ_ONLY_TOOLS = {
     "get_paper_details",
     "search_by_doi",
     "search_by_citation_key",
+    "get_item_live",
 }
 
 WRITE_TOOLS = {
