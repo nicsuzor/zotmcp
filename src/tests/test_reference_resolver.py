@@ -346,3 +346,23 @@ async def test_citation_confirmed_by_openalex_without_doi_is_verified():
 async def test_unparseable_citation_raises():
     with pytest.raises(ResolutionError, match="Could not parse"):
         await resolve_reference("not a citation at all")
+
+
+def test_accept_rejects_candidate_without_container_when_citation_names_one():
+    cand = {
+        "title": PP,
+        "authors": ["Kylie Pappalardo", "Nicolas Suzor"],
+        "year": 2018,
+        "container": "",
+    }
+    ok, why = accept(cand, parse_citation(CITE))
+    assert not ok and "container" in why
+
+
+@respx.mock
+async def test_translate_http_300_is_an_error():
+    respx.post(f"{TS}/search").mock(
+        return_value=httpx.Response(300, json={"items": {}})
+    )
+    with pytest.raises(TranslationError, match="300"):
+        await translate("x", "search")

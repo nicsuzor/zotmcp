@@ -82,7 +82,10 @@ async def translate(
     try:
         try:
             resp = await client.post(
-                url, content=value.encode(), headers={"Content-Type": "text/plain"}
+                url,
+                content=value.encode(),
+                headers={"Content-Type": "text/plain"},
+                timeout=TRANSLATION_TIMEOUT,
             )
         except httpx.HTTPError as e:
             raise TranslationError(

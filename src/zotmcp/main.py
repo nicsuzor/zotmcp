@@ -1407,6 +1407,16 @@ async def resolve_and_create(
             "error": str(e),
             "title": ref.metadata.get("title"),
             "item_type": ref.item_type,
+            "authors": [
+                " ".join(
+                    filter(
+                        None, [c.get("firstName"), c.get("lastName") or c.get("name")]
+                    )
+                )
+                for c in ref.metadata.get("creators", [])
+            ],
+            "year": (ref.metadata.get("date") or "")[:4] or None,
+            "doi": ref.metadata.get("doi"),
             "metadata": ref.metadata,
             "pdf_url": ref.pdf_url,
             "pdf_source": ref.pdf_source,

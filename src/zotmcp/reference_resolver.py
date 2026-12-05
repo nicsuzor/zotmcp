@@ -173,6 +173,8 @@ def accept(candidate: dict, parsed: dict) -> tuple[bool, str]:
     if py and cy and abs(py - cy) > ACCEPT_YEAR_TOLERANCE:
         return False, f"year {cy} vs {py}"
     pc, cc = parsed.get("container", ""), candidate.get("container", "")
+    if pc and not cc:
+        return False, "candidate gives no container to check against the citation"
     if pc and cc:
         csim = title_similarity(pc, cc)
         if csim < ACCEPT_CONTAINER:
