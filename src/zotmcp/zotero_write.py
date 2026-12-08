@@ -70,7 +70,13 @@ UPLOAD_DIR_ENV = "ZOTMCP_UPLOAD_DIR"
 def get_upload_dir() -> Path:
     """Return the resolved directory from which ``upload_attachment`` may read files."""
     raw = os.environ.get(UPLOAD_DIR_ENV, "").strip() or DEFAULT_UPLOAD_DIR
-    return Path(raw).resolve()
+    resolved = Path(raw).resolve()
+    if resolved == Path("/"):
+        raise ZoteroWriteError(
+            f"{UPLOAD_DIR_ENV} must not resolve to the filesystem root '/'; "
+            f"configure a dedicated upload folder (default {DEFAULT_UPLOAD_DIR})"
+        )
+    return resolved
 
 
 # Full text sent to Zotero's fulltext endpoint for a PDF zotmcp itself stored. Zotero
