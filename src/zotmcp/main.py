@@ -1418,7 +1418,7 @@ async def import_attachment(
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 async def upload_attachment(
-    item_key: str, path: str, title: str = "Full Text PDF"
+    item_key: str, path: str, title: Optional[str] = None
 ) -> UploadAttachmentOutput:
     """Attach a local file at ``path`` to an existing Zotero item as a stored (imported_file) attachment.
 
@@ -1433,12 +1433,14 @@ async def upload_attachment(
     ``.pdf`` files) starts with ``%PDF-`` magic bytes; refuses unknown item keys
     and verifies by reading back that the attachment exists on the item.
 
-    Idempotent: a stored attachment with the same title is not re-uploaded.
+    Idempotent: a stored attachment with the same title and content type is not
+    re-uploaded.
 
     Args:
         item_key: Zotero item key of an existing parent item.
         path: Local filesystem path readable by the Zotero MCP server (not file bytes).
-        title: Display title for the attachment.
+        title: Display title for the attachment (defaults to ``"Full Text PDF"`` for
+            PDFs or the file's basename for other file types).
 
     Returns:
         {"attachment_key": str, "created": bool, "stored": True, "verified": True,
@@ -1454,7 +1456,7 @@ async def upload_attachment(
     try:
         return await asyncio.get_event_loop().run_in_executor(
             None,
-            lambda: writer.add_stored_attachment_from_path(item_key, path, title),
+            lambda: writer.add_stored_attachment_from_path(item_key, path, title=title),
         )
     except Exception as e:
         raise ToolError(f"{e} (item_key={item_key}, path={path})") from e

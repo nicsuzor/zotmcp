@@ -170,6 +170,57 @@ class TestUploadAttachmentFromPath:
         with pytest.raises(ZoteroWriteError, match="ATTACHKEY"):
             writer.add_stored_attachment_from_path("PARENTKEY", str(pdf_file))
 
+    def test_rejects_empty_file_and_blank_path(self, tmp_path):
+        """0-byte files and blank paths are refused."""
+        empty_file = tmp_path / "empty.pdf"
+        empty_file.write_bytes(b"")
+        writer, mock_zot = _make_writer()
+
+        with pytest.raises(ZoteroWriteError, match="must not be empty"):
+            writer.add_stored_attachment_from_path("PARENTKEY", "   ")
+        with pytest.raises(ZoteroWriteError, match="empty"):
+            writer.add_stored_attachment_from_path("PARENTKEY", str(empty_file))
+
+        mock_zot.create_items.assert_not_called()
+
+    def test_non_pdf_upload_does_not_collide_with_default_pdf(self, tmp_path):
+        """Non-PDF uploads default title to basename and do not collide with Full Text PDF."""
+        txt_file = tmp_path / "supplement.txt"
+        txt_file.write_bytes(b"supplemental data")
+
+        writer, mock_zot = _make_writer()
+        _stage_parent(mock_zot, "PARENTKEY")
+        _stage_upload(mock_zot, success=[{"key": "TXTATTACH"}])
+        existing_pdf = {
+            "key": "PDFATTACH",
+            "data": {
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "title": "Full Text PDF",
+                "contentType": "application/pdf",
+                "md5": "abc123",
+            },
+        }
+        uploaded_txt = {
+            "key": "TXTATTACH",
+            "data": {
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "title": "supplement.txt",
+                "contentType": "text/plain",
+                "md5": "def456",
+            },
+        }
+        mock_zot.children.side_effect = [[existing_pdf], [existing_pdf, uploaded_txt]]
+
+        res = writer.add_stored_attachment_from_path("PARENTKEY", str(txt_file))
+        assert res["attachment_key"] == "TXTATTACH"
+        assert res["created"] is True
+        assert res["content_type"] == "text/plain"
+        template = mock_zot.create_items.call_args[0][0][0]
+        assert template["title"] == "supplement.txt"
+        assert template["filename"] == "supplement.txt"
+
 
 class TestUploadAttachmentTool:
     async def test_mcp_tool_delegates_and_returns_result(self, tmp_path):
@@ -186,12 +237,12 @@ class TestUploadAttachmentTool:
             "content_type": "application/pdf",
         }
         with patch.object(zm, "_get_writer", return_value=writer):
-            res = await zm.upload_attachment("AQC9NSRB", str(pdf_file))
+            res = await zm.upload_attachment.fn("AQC9NSRB", str(pdf_file))
 
         assert res["attachment_key"] == "ATTACHKEY"
         assert res["verified"] is True
         writer.add_stored_attachment_from_path.assert_called_once_with(
-            "AQC9NSRB", str(pdf_file), "Full Text PDF"
+            "AQC9NSRB", str(pdf_file), title=None
         )
 
     async def test_mcp_tool_wraps_errors_in_tool_error(self):
@@ -201,10 +252,10 @@ class TestUploadAttachmentTool:
         )
         with patch.object(zm, "_get_writer", return_value=writer):
             with pytest.raises(ToolError, match="File not found"):
-                await zm.upload_attachment("AQC9NSRB", "/tmp/missing.pdf")
+                await zm.upload_attachment.fn("AQC9NSRB", "/tmp/missing.pdf")
 
     def test_mcp_tool_docstring_documents_paths_and_no_bytes(self):
-        doc = zm.upload_attachment.__doc__ or ""
+        doc = zm.upload_attachment.description or zm.upload_attachment.fn.__doc__ or ""
         assert "path" in doc.lower()
         assert "not file bytes" in doc.lower() or "not bytes" in doc.lower()
         assert "/chromadb" in doc or "/app/zotmcp" in doc

@@ -45,6 +45,7 @@ WRITE_TOOLS = {
     "add_note",
     "link_attachment",
     "import_attachment",
+    "upload_attachment",
     "resolve_and_create",
 }
 

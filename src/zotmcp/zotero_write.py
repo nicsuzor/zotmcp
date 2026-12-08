@@ -678,9 +678,14 @@ class ZoteroWriter:
         logger.info(f"Linked URL attachment {attachment_key} to {item_key}")
         return {"attachment_key": attachment_key}
 
-    def _existing_stored_pdf(self, item_key: str, title: str) -> Optional[str]:
+    def _existing_stored_pdf(
+        self,
+        item_key: str,
+        title: str,
+        content_type: Optional[str] = None,
+    ) -> Optional[str]:
         """Return the key of an existing imported (stored) attachment on the item
-        whose title matches, else None.
+        whose title (and, when known, contentType) matches, else None.
 
         Makes the stored-attachment path idempotent: pyzotero's attachment upload
         always POSTs a *new* child item, so without this guard a second call would
@@ -690,10 +695,16 @@ class ZoteroWriter:
         children = self._retry_on_rate_limit(self._zot.children, item_key)
         for child in children:
             data = child.get("data", {})
+            existing_ct = data.get("contentType")
             if (
                 data.get("itemType") == "attachment"
                 and str(data.get("linkMode", "")).startswith("imported")
                 and data.get("title") == title
+                and (
+                    content_type is None
+                    or not existing_ct
+                    or existing_ct == content_type
+                )
                 and data.get(
                     "md5"
                 )  # an empty shell from a failed upload is not a stored file
@@ -837,7 +848,7 @@ class ZoteroWriter:
         self,
         item_key: str,
         path: str,
-        title: str = "Full Text PDF",
+        title: Optional[str] = None,
         index_fulltext: bool = False,
     ) -> dict:
         """Validate a local file at ``path`` and upload it as a STORED (imported_file) attachment.
@@ -854,6 +865,12 @@ class ZoteroWriter:
             raise ZoteroWriteError(f"File not found: {path}")
         if not p.is_file():
             raise ZoteroWriteError(f"Path is not a regular file: {path}")
+        try:
+            file_size = p.stat().st_size
+        except OSError as e:
+            raise ZoteroWriteError(f"Cannot read file {path}: {e}") from e
+        if file_size > PDF_MAX_BYTES:
+            raise ZoteroWriteError(f"File {path} exceeds {PDF_MAX_BYTES} bytes")
         try:
             content = p.read_bytes()
         except OSError as e:
@@ -874,6 +891,12 @@ class ZoteroWriter:
                 f"magic bytes (got {content[:16]!r}); refusing to upload"
             )
 
+        effective_title = (
+            title
+            if title is not None
+            else ("Full Text PDF" if content_type == "application/pdf" else p.name)
+        )
+
         try:
             item = self._lookup(self._zot.item, item_key)
         except ze.ResourceNotFoundError as e:
@@ -881,10 +904,12 @@ class ZoteroWriter:
         if not item or "data" not in item:
             raise ZoteroWriteError(f"Item {item_key} not found")
 
-        existing = self._existing_stored_pdf(item_key, title)
+        existing = self._existing_stored_pdf(
+            item_key, effective_title, content_type=content_type
+        )
         if existing:
             logger.info(
-                f"Stored attachment '{title}' already present on {item_key} "
+                f"Stored attachment '{effective_title}' already present on {item_key} "
                 f"({existing}); skipping upload"
             )
             return {
@@ -897,7 +922,7 @@ class ZoteroWriter:
             }
 
         if content_type == "application/pdf":
-            filename = _safe_pdf_filename(title)
+            filename = _safe_pdf_filename(effective_title)
         else:
             base = re.sub(r"[^\w\-. ]+", "_", p.name.strip())
             filename = re.sub(r"\s+", " ", base).strip(" ._")[:120] or "attachment"
@@ -905,7 +930,7 @@ class ZoteroWriter:
         out = self._upload_stored_bytes(
             item_key=item_key,
             content=content,
-            title=title,
+            title=effective_title,
             filename=filename,
             content_type=content_type,
             index_fulltext=index_fulltext,
