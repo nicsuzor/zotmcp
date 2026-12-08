@@ -313,18 +313,25 @@ class ZoteroWriter:
         }
         return decide(incoming, candidates), candidates
 
-    def read_item(self, item_key: str) -> dict:
+    def read_item(self, item_key: str, full: bool = False) -> dict:
         """Read an item (and its children) straight from the Zotero API.
 
         Unlike the search/get_item tools this never touches the local vector cache,
         so an item created a moment ago is visible.
+
+        Args:
+            item_key: Zotero item key.
+            full: When True, return all fields from ``item["data"]`` (including
+                abstractNote, ISSN, journalAbbreviation, language, rights,
+                accessDate, libraryCatalog, and full extra).
         """
         item = self._lookup(self._zot.item, item_key)
         if not item or "data" not in item:
             raise ZoteroWriteError(f"Item {item_key} not found")
         children = self._lookup(self._zot.children, item_key) or []
+        base = self._full_record(item) if full else self._summarise(item)
         return {
-            **self._summarise(item),
+            **base,
             "children": [
                 {
                     "key": c.get("key"),
@@ -338,6 +345,20 @@ class ZoteroWriter:
                 for c in children
             ],
         }
+
+    @staticmethod
+    def _full_record(item: dict) -> dict:
+        d = item.get("data", {})
+        out = {
+            "key": item.get("key") or d.get("key"),
+            "version": item.get("version") or d.get("version"),
+        }
+        for k, v in d.items():
+            if k in ("key", "version", "tags"):
+                continue
+            out[k] = v
+        out["tags"] = [t["tag"] for t in d.get("tags", [])]
+        return out
 
     @staticmethod
     def _summarise(item: dict) -> dict:
@@ -753,6 +774,15 @@ class ZoteroWriter:
                 resp = client.get(url)
                 resp.raise_for_status()
                 content = resp.content
+        except httpx.HTTPStatusError as e:
+            cf = e.response.headers.get("cf-mitigated")
+            detail = f"HTTP {e.response.status_code}"
+            if cf:
+                detail += f" (cf-mitigated: {cf})"
+            raise ZoteroWriteError(
+                f"Failed to download PDF from {url}: {detail} ({e})",
+                status_code=e.response.status_code,
+            )
         except httpx.HTTPError as e:
             raise ZoteroWriteError(f"Failed to download PDF from {url}: {e}")
 

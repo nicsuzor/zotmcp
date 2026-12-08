@@ -97,6 +97,7 @@ class Reference:
     metadata: dict
     pdf_url: Optional[str] = None
     pdf_source: Optional[str] = None
+    pdf_locations: list[dict] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
     verified: bool = True
     tags: list[str] = field(default_factory=list)
@@ -307,34 +308,85 @@ async def _semantic_scholar(client, parsed) -> tuple[list[dict], str]:
 
 
 def _from_paper(paper: PaperInfo) -> dict:
-    meta: dict = {"title": paper.title, "creators": _creators(paper.authors)}
-    if paper.year:
-        meta["date"] = str(paper.year)
+    creators = list(paper.creators) if paper.creators else _creators(paper.authors)
+    meta: dict = {"title": paper.title, "creators": creators}
+    date_val = paper.date or (str(paper.year) if paper.year else None)
+    if date_val:
+        meta["date"] = date_val
     if paper.doi:
         meta["doi"] = paper.doi
+    if paper.url:
+        meta["url"] = paper.url
     if paper.abstract:
         meta["abstractNote"] = paper.abstract
+    if paper.publication_title:
+        meta["publicationTitle"] = paper.publication_title
     if paper.extra:
         meta["extra"] = paper.extra
+    fields: dict = {}
+    for key, val in (
+        ("volume", paper.volume),
+        ("issue", paper.issue),
+        ("pages", paper.pages),
+        ("publisher", paper.publisher),
+        ("ISSN", paper.issn),
+        ("journalAbbreviation", paper.journal_abbreviation),
+        ("language", paper.language),
+        ("rights", paper.rights),
+        ("accessDate", paper.access_date),
+        ("libraryCatalog", paper.library_catalog),
+    ):
+        if val:
+            fields[key] = val
+    if fields:
+        meta["fields"] = fields
     return meta
+
+
+def _merge_extra(base_extra: str, overlay_extra: str) -> str:
+    """Combine Extra lines from two sources without duplicating identical lines."""
+    seen: set[str] = set()
+    lines: list[str] = []
+    for raw in (base_extra, overlay_extra):
+        for ln in str(raw or "").splitlines():
+            s = ln.strip()
+            if s and s not in seen:
+                seen.add(s)
+                lines.append(s)
+    return "\n".join(lines)
 
 
 async def _resolve_doi_like(doi_or_arxiv: str, client, notes) -> Reference:
     paper = await resolve_paper(doi_or_arxiv, client=client)
+    sources = ["arxiv"] if paper.arxiv_id else ["crossref+unpaywall"]
+    if any(loc.get("source") == "openalex" for loc in paper.pdf_locations):
+        sources.append("openalex")
     ref = Reference(
         item_type=paper.item_type,
         metadata=_from_paper(paper),
         pdf_url=paper.pdf_url,
         pdf_source=paper.pdf_source,
-        sources=["arxiv" if paper.arxiv_id else "crossref+unpaywall"],
+        pdf_locations=list(paper.pdf_locations),
+        sources=sources,
     )
     if paper.arxiv_id:
         return ref
     try:
         item = await translate(paper.doi or doi_or_arxiv, "search", client=client)
         t_type, t_meta = to_metadata(item)
-        # translation-server wins on bibliographic fields; the OA PDF stays from Unpaywall/S2
+        # translation-server wins on top-level bibliographic fields, while
+        # preserving Crossref's `fields` and `extra` lines that translation-server lacks.
+        base_fields = dict(ref.metadata.get("fields") or {})
+        ts_fields = {k: v for k, v in (t_meta.get("fields") or {}).items() if v}
+        merged_fields = {**base_fields, **ts_fields}
+        merged_extra = _merge_extra(
+            ref.metadata.get("extra", ""), t_meta.get("extra", "")
+        )
         merged = {**ref.metadata, **{k: v for k, v in t_meta.items() if v}}
+        if merged_fields:
+            merged["fields"] = merged_fields
+        if merged_extra:
+            merged["extra"] = merged_extra
         if not t_meta.get("creators"):
             merged["creators"] = ref.metadata.get("creators", [])
         merged["doi"] = ref.metadata.get("doi") or t_meta.get("doi")

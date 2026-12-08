@@ -349,8 +349,10 @@ class ResolveAndCreateOutput(BaseModel):
     review_keys: Optional[list[str]] = None
     sources: Optional[list[str]] = None
     verified: Optional[bool] = None
+    metadata_verified: Optional[bool] = None
     notes: Optional[list[str]] = None
     pdf_attachment_error: Optional[str] = None
+    pdf_attempts: Optional[list[dict]] = None
     fulltext: Optional[dict] = None
     status: Optional[str] = None
     candidates: Optional[list[dict]] = None

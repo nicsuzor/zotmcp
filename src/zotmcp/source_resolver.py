@@ -8,13 +8,16 @@ Resolution order:
 
 Uses httpx for all HTTP calls (already a project dependency).
 """
+
 from __future__ import annotations
 
+import html
 import logging
 import os
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
@@ -25,9 +28,7 @@ logger = logging.getLogger(__name__)
 #   2605.29800        (new-style, 4-digit + 5-digit)
 #   2203.11171v3      (with version suffix)
 #   arxiv:2605.29800  (prefixed)
-ARXIV_PATTERN = re.compile(
-    r"^(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)$", re.IGNORECASE
-)
+ARXIV_PATTERN = re.compile(r"^(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)$", re.IGNORECASE)
 
 # Contact email for the CrossRef/Unpaywall polite pools. Override via the
 # ZOTMCP_CONTACT_EMAIL env var; defaults to a non-personal project placeholder.
@@ -46,8 +47,78 @@ class PaperInfo:
     abstract: Optional[str]
     item_type: str  # "preprint" for arXiv, "journalArticle" for DOI papers, etc.
     pdf_url: Optional[str]
-    pdf_source: Optional[str]  # "arxiv", "unpaywall", "semantic_scholar", or None
+    pdf_source: Optional[
+        str
+    ]  # "arxiv", "unpaywall", "openalex", "semantic_scholar", or None
     extra: str = ""  # e.g. "arXiv:2605.29800"
+    date: Optional[str] = None
+    publisher: Optional[str] = None
+    publication_title: Optional[str] = None
+    journal_abbreviation: Optional[str] = None
+    issn: Optional[str] = None
+    language: Optional[str] = None
+    rights: Optional[str] = None
+    volume: Optional[str] = None
+    issue: Optional[str] = None
+    pages: Optional[str] = None
+    url: Optional[str] = None
+    access_date: Optional[str] = None
+    library_catalog: Optional[str] = None
+    pdf_locations: list[dict] = field(default_factory=list)
+    creators: list[dict] = field(default_factory=list)
+
+
+def _unescape_html(text: str) -> str:
+    """Unescape HTML entities repeatedly (Crossref sometimes double-escapes)."""
+    cur = text
+    for _ in range(5):
+        nxt = html.unescape(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _strip_jats_xml(text: str) -> str:
+    """Strip JATS/XML tags from Crossref abstracts and unescape HTML entities."""
+    stripped = re.sub(r"<[^>]+>", " ", text)
+    return " ".join(_unescape_html(stripped).split())
+
+
+def _format_date_parts(dp: dict) -> Optional[str]:
+    """Format a Crossref date-parts object as YYYY, YYYY-MM, or YYYY-MM-DD."""
+    parts = (dp or {}).get("date-parts") or []
+    if not parts or not parts[0]:
+        return None
+    nums = [p for p in parts[0] if isinstance(p, int)]
+    if not nums:
+        return None
+    if len(nums) >= 3:
+        return f"{nums[0]:04d}-{nums[1]:02d}-{nums[2]:02d}"
+    if len(nums) == 2:
+        return f"{nums[0]:04d}-{nums[1]:02d}"
+    return f"{nums[0]:04d}"
+
+
+def _format_license(licenses: list) -> Optional[str]:
+    """Format Crossref license entries into a concise Zotero rights string."""
+    if not isinstance(licenses, list) or not licenses:
+        return None
+    chosen = None
+    for lic in licenses:
+        if isinstance(lic, dict) and lic.get("URL"):
+            if lic.get("content-version") == "vor":
+                chosen = lic
+                break
+            if chosen is None:
+                chosen = lic
+    if not chosen:
+        return None
+    url = str(chosen["URL"]).strip()
+    m = re.search(r"creativecommons\.org/licenses/([^/]+)/([^/]+)", url, re.IGNORECASE)
+    label = f"CC {m.group(1).upper()} {m.group(2)}" if m else url
+    ver = chosen.get("content-version")
+    return f"{label} ({ver})" if ver else label
 
 
 async def resolve_paper(
@@ -80,7 +151,7 @@ async def resolve_paper(
     doi = identifier
     for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
         if doi.lower().startswith(prefix):
-            doi = doi[len(prefix):]
+            doi = doi[len(prefix) :]
             break
 
     return await _resolve_doi(doi, email=email, client=client)
@@ -117,9 +188,7 @@ async def _resolve_arxiv(
     # Normalise whitespace in title (arXiv sometimes has newlines)
     title = " ".join(title.split())
 
-    abstract = (
-        entry.findtext("atom:summary", default="", namespaces=ns) or ""
-    ).strip()
+    abstract = (entry.findtext("atom:summary", default="", namespaces=ns) or "").strip()
 
     # Authors
     authors: list[str] = []
@@ -130,7 +199,9 @@ async def _resolve_arxiv(
 
     # Publication year from the published date (ISO 8601)
     published = entry.findtext("atom:published", default="", namespaces=ns) or ""
-    year: Optional[int] = int(published[:4]) if published and published[:4].isdigit() else None
+    year: Optional[int] = (
+        int(published[:4]) if published and published[:4].isdigit() else None
+    )
 
     # DOI cross-reference if present
     doi = entry.findtext("arxiv:doi", default=None, namespaces=ns)
@@ -162,23 +233,52 @@ async def _resolve_doi(
     email: str = DEFAULT_EMAIL,
     client: Optional[httpx.AsyncClient] = None,
 ) -> PaperInfo:
-    """Resolve a DOI via CrossRef + Unpaywall + Semantic Scholar fallback.
+    """Resolve a DOI via CrossRef + Unpaywall + OpenAlex + Semantic Scholar.
 
     CrossRef provides bibliographic metadata.
-    Unpaywall provides the best OA PDF URL.
-    Semantic Scholar fills in gaps if both previous sources miss.
+    Unpaywall, OpenAlex, and Semantic Scholar provide OA PDF locations.
 
     A shared ``client`` may be passed for connection pooling; it is left open
     for the caller to close. When omitted a client is created and closed here.
     """
+    contact_email = email or os.environ.get("ZOTMCP_CONTACT_EMAIL", DEFAULT_EMAIL)
     title: str = doi  # fallback if CrossRef fails
     authors: list[str] = []
+    creators: list[dict] = []
     year: Optional[int] = None
+    date: Optional[str] = None
     abstract: Optional[str] = None
     item_type: str = "journalArticle"
+    publisher: Optional[str] = None
+    publication_title: Optional[str] = None
+    journal_abbreviation: Optional[str] = None
+    issn: Optional[str] = None
+    language: Optional[str] = None
+    rights: Optional[str] = None
+    volume: Optional[str] = None
+    issue: Optional[str] = None
+    pages: Optional[str] = None
+    url: Optional[str] = f"https://doi.org/{doi}"
+    access_date: Optional[str] = None
+    library_catalog: Optional[str] = None
+    extra_lines: list[str] = []
 
-    pdf_url: Optional[str] = None
-    pdf_source: Optional[str] = None
+    pdf_locations: list[dict] = []
+    seen_pdf_urls: set[str] = set()
+
+    def _add_pdf_location(
+        candidate_url: Optional[str], source: str, host_type: Optional[str] = None
+    ) -> None:
+        if not candidate_url or not isinstance(candidate_url, str):
+            return
+        u = candidate_url.strip()
+        if not u or u in seen_pdf_urls:
+            return
+        seen_pdf_urls.add(u)
+        loc: dict = {"url": u, "source": source}
+        if host_type:
+            loc["host_type"] = host_type
+        pdf_locations.append(loc)
 
     owns_client = client is None
     if owns_client:
@@ -189,90 +289,193 @@ async def _resolve_doi(
         try:
             resp = await client.get(
                 crossref_url,
-                headers={"User-Agent": f"zotmcp/1.0 (mailto:{email})"},
+                headers={"User-Agent": f"zotmcp/1.0 (mailto:{contact_email})"},
             )
             if resp.status_code == 200:
                 resp_json = resp.json()
-                work = (resp_json.get("message") or {}) if isinstance(resp_json, dict) else {}
+                work = (
+                    (resp_json.get("message") or {})
+                    if isinstance(resp_json, dict)
+                    else {}
+                )
+                access_date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                library_catalog = "Crossref"
+
                 title_list = work.get("title") or []
                 if title_list:
-                    title = title_list[0]
+                    title = _unescape_html(title_list[0])
 
-                for a in (work.get("author") or []):
+                for a in work.get("author") or []:
                     if not isinstance(a, dict):
                         continue
                     given = a.get("given", "")
                     family = a.get("family", "")
                     if given or family:
                         name = f"{given} {family}".strip()
+                        creators.append(
+                            {
+                                "firstName": given,
+                                "lastName": family,
+                                "creatorType": "author",
+                            }
+                            if family
+                            else {"name": name, "creatorType": "author"}
+                        )
                     else:
                         name = a.get("name", "")
+                        if name:
+                            creators.append({"name": name, "creatorType": "author"})
                     if name:
                         authors.append(name)
+                        orcid = a.get("ORCID")
+                        if orcid:
+                            extra_lines.append(f"ORCID: {name} {orcid}")
 
-                # Extract year from published dates
+                # Date rule: published-print first, then published-online, then published
+                picked_field: Optional[str] = None
                 for date_field in ("published-print", "published-online", "published"):
                     dp = work.get(date_field, {})
-                    if dp:
-                        parts = dp.get("date-parts", [[]])
-                        if parts and parts[0]:
-                            year = parts[0][0]
-                            break
+                    formatted = _format_date_parts(dp)
+                    if formatted:
+                        date = formatted
+                        year = int(formatted[:4])
+                        picked_field = date_field
+                        break
 
-                abstract = work.get("abstract")
+                if picked_field == "published-print":
+                    online_date = _format_date_parts(work.get("published-online", {}))
+                    if online_date and online_date != date:
+                        extra_lines.append(f"Original Date: {online_date}")
+
+                raw_abstract = work.get("abstract")
+                if raw_abstract:
+                    abstract = _strip_jats_xml(raw_abstract) or None
+
+                if work.get("publisher"):
+                    publisher = _unescape_html(str(work["publisher"]))
+
+                ct = work.get("container-title") or []
+                if ct:
+                    publication_title = _unescape_html(str(ct[0]))
+
+                sct = work.get("short-container-title") or []
+                if sct:
+                    journal_abbreviation = _unescape_html(str(sct[0]))
+
+                issn_list = [str(i) for i in (work.get("ISSN") or []) if i]
+                if issn_list:
+                    issn = ", ".join(issn_list)
+
+                if work.get("language"):
+                    language = str(work["language"])
+
+                rights = _format_license(work.get("license") or [])
+
+                if work.get("volume"):
+                    volume = str(work["volume"])
+                if work.get("issue"):
+                    issue = str(work["issue"])
+                if work.get("page"):
+                    pages = str(work["page"])
+                if work.get("URL"):
+                    url = str(work["URL"])
+
+                for funder in work.get("funder") or []:
+                    if not isinstance(funder, dict) or not funder.get("name"):
+                        continue
+                    awards = [str(aw) for aw in (funder.get("award") or []) if aw]
+                    if awards:
+                        extra_lines.append(
+                            f"Funder: {funder['name']} ({', '.join(awards)})"
+                        )
+                    else:
+                        extra_lines.append(f"Funder: {funder['name']}")
+
                 item_type = _crossref_type_to_zotero(work.get("type", ""))
         except Exception as e:
             logger.warning(f"CrossRef lookup failed for DOI {doi}: {e}")
 
-        # ── Unpaywall OA PDF ───────────────────────────────────────────────
-        unpaywall_url = f"https://api.unpaywall.org/v2/{doi}?email={email}"
+        # ── Unpaywall OA PDFs ──────────────────────────────────────────────
+        unpaywall_url = f"https://api.unpaywall.org/v2/{doi}?email={contact_email}"
         try:
             resp = await client.get(unpaywall_url)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict) and data.get("is_oa"):
                     best = data.get("best_oa_location") or {}
-                    candidate = best.get("url_for_pdf")
-                    if candidate:
-                        pdf_url = candidate
-                        pdf_source = "unpaywall"
+                    _add_pdf_location(
+                        best.get("url_for_pdf"), "unpaywall", best.get("host_type")
+                    )
+                    for loc in data.get("oa_locations") or []:
+                        if isinstance(loc, dict):
+                            _add_pdf_location(
+                                loc.get("url_for_pdf"),
+                                "unpaywall",
+                                loc.get("host_type"),
+                            )
         except Exception as e:
             logger.warning(f"Unpaywall lookup failed for DOI {doi}: {e}")
 
-        # ── Semantic Scholar fallback ──────────────────────────────────────
-        if not pdf_url:
-            s2_url = (
-                f"https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}"
-                f"?fields=openAccessPdf,title,authors,year,abstract"
-            )
-            try:
-                resp = await client.get(s2_url)
-                if resp.status_code == 200:
-                    s2data = resp.json()
-                    if isinstance(s2data, dict):
-                        oa_pdf = s2data.get("openAccessPdf") or {}
-                        candidate = oa_pdf.get("url")
-                        if candidate:
-                            pdf_url = candidate
-                            pdf_source = "semantic_scholar"
-                        # Fill in metadata gaps from S2
-                        if not title or title == doi:
-                            title = s2data.get("title") or title
-                        if not authors:
-                            authors = [
-                                a.get("name", "")
-                                for a in (s2data.get("authors") or [])
-                                if isinstance(a, dict)
-                            ]
-                        if year is None:
-                            year = s2data.get("year")
-                        if not abstract:
-                            abstract = s2data.get("abstract")
-            except Exception as e:
-                logger.warning(f"Semantic Scholar lookup failed for DOI {doi}: {e}")
+        # ── OpenAlex OA PDFs ───────────────────────────────────────────────
+        openalex_url = f"https://api.openalex.org/works/https://doi.org/{doi}"
+        try:
+            resp = await client.get(openalex_url, params={"mailto": contact_email})
+            if resp.status_code == 200:
+                oadata = resp.json()
+                if isinstance(oadata, dict):
+                    best_oa = oadata.get("best_oa_location") or {}
+                    _add_pdf_location(
+                        best_oa.get("pdf_url"),
+                        "openalex",
+                        (best_oa.get("source") or {}).get("type"),
+                    )
+                    for loc in oadata.get("locations") or []:
+                        if isinstance(loc, dict) and loc.get("is_oa"):
+                            _add_pdf_location(
+                                loc.get("pdf_url"),
+                                "openalex",
+                                (loc.get("source") or {}).get("type"),
+                            )
+                    oa_info = oadata.get("open_access") or {}
+                    _add_pdf_location(oa_info.get("oa_url"), "openalex")
+        except Exception as e:
+            logger.warning(f"OpenAlex lookup failed for DOI {doi}: {e}")
+
+        # ── Semantic Scholar OA PDF + metadata fallback ────────────────────
+        s2_url = (
+            f"https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}"
+            f"?fields=openAccessPdf,title,authors,year,abstract"
+        )
+        try:
+            resp = await client.get(s2_url)
+            if resp.status_code == 200:
+                s2data = resp.json()
+                if isinstance(s2data, dict):
+                    oa_pdf = s2data.get("openAccessPdf") or {}
+                    _add_pdf_location(oa_pdf.get("url"), "semantic_scholar")
+                    # Fill in metadata gaps from S2
+                    if not title or title == doi:
+                        title = s2data.get("title") or title
+                    if not authors:
+                        authors = [
+                            a.get("name", "")
+                            for a in (s2data.get("authors") or [])
+                            if isinstance(a, dict)
+                        ]
+                    if year is None:
+                        year = s2data.get("year")
+                    if date is None and year is not None:
+                        date = str(year)
+                    if not abstract:
+                        abstract = s2data.get("abstract")
+        except Exception as e:
+            logger.warning(f"Semantic Scholar lookup failed for DOI {doi}: {e}")
     finally:
         if owns_client:
             await client.aclose()
+
+    pdf_url = pdf_locations[0]["url"] if pdf_locations else None
+    pdf_source = pdf_locations[0]["source"] if pdf_locations else None
 
     return PaperInfo(
         title=title,
@@ -284,7 +487,22 @@ async def _resolve_doi(
         item_type=item_type,
         pdf_url=pdf_url,
         pdf_source=pdf_source,
-        extra="",
+        extra="\n".join(extra_lines),
+        date=date,
+        publisher=publisher,
+        publication_title=publication_title,
+        journal_abbreviation=journal_abbreviation,
+        issn=issn,
+        language=language,
+        rights=rights,
+        volume=volume,
+        issue=issue,
+        pages=pages,
+        url=url,
+        access_date=access_date,
+        library_catalog=library_catalog,
+        pdf_locations=pdf_locations,
+        creators=creators,
     )
 
 

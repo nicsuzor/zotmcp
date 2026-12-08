@@ -1191,7 +1191,7 @@ async def create_item(
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def get_item_live(item_key: str) -> GetItemLiveOutput:
+async def get_item_live(item_key: str, full: bool = False) -> GetItemLiveOutput:
     """Read an item and its child attachments straight from the Zotero API.
 
     Unlike get_item/search (which read the local vector cache and cannot see items
@@ -1199,10 +1199,15 @@ async def get_item_live(item_key: str) -> GetItemLiveOutput:
     verify what create_item / import_attachment just wrote: citationKey, tags, and
     whether a child attachment is a stored file (linkMode imported_file) or a link.
 
+    Args:
+        item_key: Zotero item key.
+        full: When True, return all Zotero fields on the item (including abstractNote,
+            ISSN, journalAbbreviation, language, rights, accessDate, libraryCatalog,
+            and full extra) rather than the compact summary.
+
     Returns:
-        item summary (key, version, itemType, title, creators, date, DOI, citationKey,
-        tags, ...) plus "children": [{key, itemType, title, linkMode, contentType,
-        filename, md5}].
+        item summary (or full record when ``full=True``) plus "children":
+        [{key, itemType, title, linkMode, contentType, filename, md5}].
 
     Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
     """
@@ -1212,7 +1217,7 @@ async def get_item_live(item_key: str) -> GetItemLiveOutput:
         raise ToolError(str(e)) from e
     try:
         return await asyncio.get_event_loop().run_in_executor(
-            None, lambda: writer.read_item(item_key)
+            None, lambda: writer.read_item(item_key, full=full)
         )
     except Exception as e:
         raise ToolError(f"{e} (item_key={item_key})") from e
@@ -1478,8 +1483,14 @@ async def resolve_and_create(
     journal-article citation. Sources, tried in order and skipped (not faked) when
     they fail:
       - arXiv id  -> arXiv API (always has a PDF)
-      - DOI       -> Crossref + Unpaywall + Semantic Scholar, merged with
-                     translation-server (volume, issue, pages, publisher, ISSN)
+      - DOI       -> Crossref + Unpaywall + OpenAlex + Semantic Scholar, merged with
+                     translation-server (volume, issue, pages, publisher, ISSN).
+                     Date rule: ``published-print`` (issue date) is used as ``date``
+                     (falling back to ``published-online``, then ``published``), and
+                     ``citationKey``'s year follows from that choice; when
+                     ``published-print`` is used and ``published-online`` is also
+                     present, the online-first date is recorded in ``Extra`` as
+                     ``Original Date: YYYY-MM-DD``.
       - ISBN      -> translation-server, Open Library and Crossref. The work is taken
                      only when the sources confirm it: translation-server's record if no
                      other source contradicts it, or two sources that agree. A lone
@@ -1503,10 +1514,20 @@ async def resolve_and_create(
     If ZOTERO_API_KEY/ZOTERO_LIBRARY_ID are not set, returns resolution metadata
     only (no Zotero write) — useful for testing the pipeline.
 
-    When store_pdf=True (default) and a free PDF is found for a NEW item, the PDF
-    bytes are uploaded as a STORED (imported_file) attachment so Zotero text-extracts
-    it. If that fails it falls back to a linked_url attachment (not full-text
-    searchable); store_pdf=False forces the linked_url path.
+    When store_pdf=True (default) and OA PDF locations are found for a NEW item,
+    every open-access location from Unpaywall, OpenAlex (``locations[]``), and
+    Semantic Scholar is tried in order to upload the PDF bytes as a STORED
+    (imported_file) attachment so Zotero text-extracts it. If all locations fail,
+    it falls back to a linked_url attachment (not full-text searchable), sets
+    ``status: "partial"``, and records an explicit warning in ``notes`` with the
+    cause, the locations tried, and a notice that the item will not be full-text
+    indexed (so the caller can hand a manually downloaded file to
+    ``upload_attachment``); store_pdf=False forces the linked_url path.
+
+    Note on ``verified``: ``verified`` (and ``metadata_verified``) indicates ONLY
+    that the bibliographic metadata was confirmed by an external source; it does
+    NOT mean a full-text PDF was downloaded or indexed. Check ``status`` (``"ok"``
+    vs ``"partial"``) and ``pdf_attachment`` for PDF status.
 
     Args:
         identifier: DOI, arXiv id, ISBN, URL, or citation text.
@@ -1517,10 +1538,11 @@ async def resolve_and_create(
             work should have; a source record is accepted only if it matches.
 
     Returns:
-        {"item_key", "created", "existing_key", "matched_by", "pdf_url", "pdf_source",
-         "title", "pdf_attachment" ("stored", "linked", "skipped_existing_item" or
-         "none"), "sources", "verified", "citation_key", "item", "review_keys",
-         "notes"}
+        {"status" ("ok", "partial", or "needs_review"), "item_key", "created",
+         "existing_key", "matched_by", "pdf_url", "pdf_source", "title",
+         "pdf_attachment" ("stored", "linked", "skipped_existing_item" or "none"),
+         "pdf_attachment_error", "pdf_attempts", "sources", "verified",
+         "metadata_verified", "citation_key", "item", "review_keys", "notes"}
 
     Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars for Zotero write.
     """
@@ -1597,62 +1619,108 @@ async def resolve_and_create(
 
     item_key = result["item_key"]
 
-    # Attach PDF if available. Prefer a STORED attachment (uploads bytes → Zotero
-    # text-extracts → full-text searchable). Fall back to a linked_url attachment
-    # if storing fails, so the reference is never lost. Never attach to an item that
-    # already existed.
+    # Attach PDF if available. Try every OA PDF location in order for a STORED
+    # attachment (uploads bytes -> Zotero text-extracts -> full-text searchable).
+    # Fall back to a linked_url attachment if all fail, and report `status: "partial"`
+    # with an explicit warning in `notes`. Never attach to an item that already existed.
+    locations = list(getattr(ref, "pdf_locations", None) or [])
+    if ref.pdf_url and not any(loc.get("url") == ref.pdf_url for loc in locations):
+        locations.insert(0, {"url": ref.pdf_url, "source": ref.pdf_source})
+
     pdf_attachment = "none"
     attachment_error = None
     fulltext = None
-    if ref.pdf_url and not result["created"]:
+    pdf_attempts: list[dict] = []
+    stored_url = ref.pdf_url
+    stored_source = ref.pdf_source
+    notes = list(ref.notes)
+
+    if locations and not result["created"]:
         pdf_attachment = "skipped_existing_item"
-    elif ref.pdf_url:
+    elif locations:
         loop = asyncio.get_event_loop()
         if store_pdf:
-            try:
-                stored = await loop.run_in_executor(
-                    None,
-                    lambda: writer.add_stored_attachment_from_url(
-                        item_key, ref.pdf_url, "Full Text PDF", index_fulltext=True
-                    ),
-                )
-                pdf_attachment = "stored"
-                fulltext = (stored or {}).get("fulltext")
-            except Exception as e:
-                attachment_error = str(e)
-                logger.warning(
-                    f"Stored PDF attachment failed for {item_key}, "
-                    f"falling back to linked_url: {e}"
-                )
+            for loc in locations:
+                loc_url = loc["url"]
+                loc_src = loc.get("source")
+                try:
+                    stored = await loop.run_in_executor(
+                        None,
+                        lambda u=loc_url: writer.add_stored_attachment_from_url(
+                            item_key, u, "Full Text PDF", index_fulltext=True
+                        ),
+                    )
+                    pdf_attachment = "stored"
+                    fulltext = (stored or {}).get("fulltext")
+                    stored_url = loc_url
+                    stored_source = loc_src
+                    pdf_attempts.append(
+                        {"url": loc_url, "source": loc_src, "status": "stored"}
+                    )
+                    break
+                except Exception as e:
+                    err_msg = str(e)
+                    attachment_error = err_msg
+                    pdf_attempts.append(
+                        {
+                            "url": loc_url,
+                            "source": loc_src,
+                            "status": "failed",
+                            "error": err_msg,
+                        }
+                    )
+                    logger.warning(
+                        f"Stored PDF attachment failed for {item_key} from {loc_url}: {e}"
+                    )
         if pdf_attachment != "stored":
+            link_url = ref.pdf_url or locations[0]["url"]
             try:
                 await loop.run_in_executor(
                     None,
-                    lambda: writer.add_attachment_from_url(
-                        item_key, ref.pdf_url, "PDF"
+                    lambda u=link_url: writer.add_attachment_from_url(
+                        item_key, u, "PDF"
                     ),
                 )
                 pdf_attachment = "linked"
             except Exception as e:
                 logger.warning(f"Failed to link PDF attachment for {item_key}: {e}")
 
+    if store_pdf and result["created"] and locations and pdf_attachment != "stored":
+        status = "partial"
+        tried_summary = "; ".join(
+            f"{a.get('source') or 'unknown'}: {a['url']} ({a.get('error') or a['status']})"
+            for a in pdf_attempts
+        )
+        notes.append(
+            f"WARNING: PDF storage failed (status: partial, pdf_attachment: {pdf_attachment}). "
+            f"Cause: {attachment_error or 'unknown error'}. "
+            "This item will not be full-text indexed. "
+            f"Open locations tried: {tried_summary}. "
+            f"Pass a manually downloaded PDF to upload_attachment (pdf_url: {ref.pdf_url or locations[0]['url']})."
+        )
+    else:
+        status = "ok"
+
     return {
+        "status": status,
         "item_key": item_key,
         "created": result["created"],
         "existing_key": result["existing_key"],
         "matched_by": result.get("matched_by"),
-        "pdf_url": ref.pdf_url,
-        "pdf_source": ref.pdf_source,
+        "pdf_url": stored_url,
+        "pdf_source": stored_source,
         "title": ref.metadata.get("title"),
         "pdf_attachment": pdf_attachment,
         "pdf_attachment_error": attachment_error,
+        "pdf_attempts": pdf_attempts,
         "fulltext": fulltext,
         "sources": ref.sources,
         "verified": ref.verified,
+        "metadata_verified": ref.verified,
         "citation_key": result.get("citation_key"),
         "item": result.get("item"),
         "review_keys": result.get("review_keys"),
-        "notes": ref.notes,
+        "notes": notes,
     }
 
 
