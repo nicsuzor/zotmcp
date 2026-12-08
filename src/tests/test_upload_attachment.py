@@ -5,7 +5,9 @@ pyzotero is mocked; no network. Helpers come from test_zotero_write.
 
 from __future__ import annotations
 
+import hashlib
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,7 +16,7 @@ from pyzotero import zotero_errors as ze
 
 import zotmcp.main as zm
 from tests.test_zotero_write import PDF_BYTES, _make_writer, _stage_upload
-from zotmcp.zotero_write import ZoteroWriteError
+from zotmcp.zotero_write import ZoteroWriteError, ZoteroWriter, get_upload_dir
 
 
 def _stage_parent(mock_zot, item_key: str = "PARENTKEY"):
@@ -26,6 +28,10 @@ def _stage_parent(mock_zot, item_key: str = "PARENTKEY"):
 
 
 class TestUploadAttachmentFromPath:
+    @pytest.fixture(autouse=True)
+    def _configure_upload_dir(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ZOTMCP_UPLOAD_DIR", str(tmp_path))
+
     def test_upload_pdf_success_with_read_back(self, tmp_path):
         """Happy path: valid PDF at path -> uploaded as imported_file and verified via read-back."""
         pdf_file = tmp_path / "meyer_2024.pdf"
@@ -68,9 +74,10 @@ class TestUploadAttachmentFromPath:
         assert mock_zot.children.call_count == 2
 
     def test_upload_idempotent_when_stored_attachment_exists(self, tmp_path):
-        """An existing imported_file with the same title is returned without re-uploading."""
+        """An existing imported_file with the same title and md5 is returned without re-uploading."""
         pdf_file = tmp_path / "paper.pdf"
         pdf_file.write_bytes(PDF_BYTES)
+        pdf_md5 = hashlib.md5(PDF_BYTES).hexdigest()
 
         writer, mock_zot = _make_writer()
         _stage_parent(mock_zot, "PARENTKEY")
@@ -81,7 +88,8 @@ class TestUploadAttachmentFromPath:
                     "itemType": "attachment",
                     "linkMode": "imported_file",
                     "title": "Full Text PDF",
-                    "md5": "abc123",
+                    "contentType": "application/pdf",
+                    "md5": pdf_md5,
                 },
             }
         ]
@@ -92,6 +100,32 @@ class TestUploadAttachmentFromPath:
         assert result["created"] is False
         assert result["stored"] is True
         assert result["verified"] is True
+        mock_zot.create_items.assert_not_called()
+        mock_zot.upload_attachments.assert_not_called()
+
+    def test_rejects_different_file_with_same_title(self, tmp_path):
+        """A different file under an existing attachment title is refused with a clear error."""
+        pdf_file = tmp_path / "different_paper.pdf"
+        pdf_file.write_bytes(PDF_BYTES + b"\n% second version\n")
+
+        writer, mock_zot = _make_writer()
+        _stage_parent(mock_zot, "PARENTKEY")
+        mock_zot.children.return_value = [
+            {
+                "key": "EXISTATTACH",
+                "data": {
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "title": "Full Text PDF",
+                    "contentType": "application/pdf",
+                    "md5": "00000000000000000000000000000000",
+                },
+            }
+        ]
+
+        with pytest.raises(ZoteroWriteError, match="different stored attachment"):
+            writer.add_stored_attachment_from_path("PARENTKEY", str(pdf_file))
+
         mock_zot.create_items.assert_not_called()
         mock_zot.upload_attachments.assert_not_called()
 
@@ -120,13 +154,55 @@ class TestUploadAttachmentFromPath:
         mock_zot.create_items.assert_not_called()
 
     def test_rejects_directory_path(self, tmp_path):
-        """A directory path is refused as not a regular file."""
+        """A subdirectory inside upload_dir is refused as not a regular file."""
+        subdir = tmp_path / "subdir"
+        subdir.mkdir()
         writer, mock_zot = _make_writer()
 
         with pytest.raises(ZoteroWriteError, match="not a regular file"):
+            writer.add_stored_attachment_from_path("PARENTKEY", str(subdir))
+
+        mock_zot.create_items.assert_not_called()
+
+    def test_rejects_outside_upload_dir_system_paths(self):
+        """Sensitive system paths outside the upload folder are refused."""
+        writer, mock_zot = _make_writer()
+
+        for probe in ("/etc/passwd", "/proc/self/environ"):
+            with pytest.raises(ZoteroWriteError, match="outside the configured upload"):
+                writer.add_stored_attachment_from_path("PARENTKEY", probe)
+
+        mock_zot.create_items.assert_not_called()
+
+    def test_rejects_dotdot_traversal_and_symlinks(self, tmp_path):
+        """Path traversal (..) and symlinks escaping upload_dir are refused."""
+        outside_dir = tmp_path.parent / f"{tmp_path.name}_outside"
+        outside_dir.mkdir(exist_ok=True)
+        outside_pdf = outside_dir / "secret.pdf"
+        outside_pdf.write_bytes(PDF_BYTES)
+
+        symlink_pdf = tmp_path / "escape.pdf"
+        symlink_pdf.symlink_to(outside_pdf)
+
+        writer, mock_zot = _make_writer()
+
+        with pytest.raises(ZoteroWriteError, match="outside the configured upload"):
+            writer.add_stored_attachment_from_path(
+                "PARENTKEY", str(tmp_path / ".." / outside_dir.name / "secret.pdf")
+            )
+        with pytest.raises(ZoteroWriteError, match="outside the configured upload"):
+            writer.add_stored_attachment_from_path("PARENTKEY", "../secret.pdf")
+        with pytest.raises(ZoteroWriteError, match="outside the configured upload"):
+            writer.add_stored_attachment_from_path("PARENTKEY", str(symlink_pdf))
+        with pytest.raises(ZoteroWriteError, match="outside the configured upload"):
             writer.add_stored_attachment_from_path("PARENTKEY", str(tmp_path))
 
         mock_zot.create_items.assert_not_called()
+
+    def test_default_upload_dir_is_uploads(self, monkeypatch):
+        """When ZOTMCP_UPLOAD_DIR is unset, the upload folder defaults to /uploads."""
+        monkeypatch.delenv("ZOTMCP_UPLOAD_DIR", raising=False)
+        assert get_upload_dir() == Path("/uploads").resolve()
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root can read chmod 000 files")
     def test_rejects_unreadable_path(self, tmp_path):
@@ -258,4 +334,44 @@ class TestUploadAttachmentTool:
         doc = zm.upload_attachment.description or zm.upload_attachment.fn.__doc__ or ""
         assert "path" in doc.lower()
         assert "not file bytes" in doc.lower() or "not bytes" in doc.lower()
-        assert "/chromadb" in doc or "/app/zotmcp" in doc
+        assert "/uploads" in doc
+        assert "ZOTMCP_UPLOAD_DIR" in doc
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("ZOTERO_API_KEY") and os.environ.get("ZOTERO_LIBRARY_ID")),
+    reason="ZOTERO_API_KEY and ZOTERO_LIBRARY_ID required for live Zotero test",
+)
+class TestUploadAttachmentLive:
+    def test_live_upload_read_back_and_delete(self, tmp_path, monkeypatch):
+        """Live integration: create temp item, upload PDF, read back, and delete both."""
+        monkeypatch.setenv("ZOTMCP_UPLOAD_DIR", str(tmp_path))
+        pdf_file = tmp_path / "live_test.pdf"
+        pdf_file.write_bytes(PDF_BYTES)
+
+        writer = ZoteroWriter()
+        created = writer._retry_on_rate_limit(
+            writer._zot.create_items,
+            [{"itemType": "document", "title": "zotmcp live upload_attachment test"}],
+        )
+        parent_key = list(created.get("success", {}).values())[0]
+        attachment_key = None
+        try:
+            res = writer.add_stored_attachment_from_path(parent_key, str(pdf_file))
+            attachment_key = res["attachment_key"]
+            assert res["created"] is True
+            assert res["stored"] is True
+            assert res["verified"] is True
+
+            children = writer._retry_on_rate_limit(writer._zot.children, parent_key)
+            assert any(
+                c.get("key") == attachment_key
+                and c.get("data", {}).get("linkMode") == "imported_file"
+                for c in children
+            )
+        finally:
+            if attachment_key:
+                att_item = writer._retry_on_rate_limit(writer._zot.item, attachment_key)
+                writer._retry_on_rate_limit(writer._zot.delete_item, att_item)
+            parent_item = writer._retry_on_rate_limit(writer._zot.item, parent_key)
+            writer._retry_on_rate_limit(writer._zot.delete_item, parent_item)

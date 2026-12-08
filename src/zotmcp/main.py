@@ -1422,23 +1422,23 @@ async def upload_attachment(
 ) -> UploadAttachmentOutput:
     """Attach a local file at ``path`` to an existing Zotero item as a stored (imported_file) attachment.
 
-    Takes a filesystem ``path`` that the server can already read — NOT file bytes
-    or base64 content. In the default container configuration (deploy/Dockerfile,
-    deploy/run.sh), the server can read paths inside the container filesystem
-    (such as ``/tmp``, ``/app/zotmcp``, and ``/chromadb``) plus any host directory
-    explicitly mounted into the container (none is mounted by default for user
-    downloads).
+    Takes a filesystem ``path`` inside the server's configured upload folder
+    (``/uploads`` by default, configurable via ``ZOTMCP_UPLOAD_DIR``) — NOT file
+    bytes or base64 content. Any path that resolves outside that folder (including
+    ``..`` traversal and symlinks pointing outside) is refused.
 
-    Before uploading, validates that the file exists, is readable, and (for
-    ``.pdf`` files) starts with ``%PDF-`` magic bytes; refuses unknown item keys
-    and verifies by reading back that the attachment exists on the item.
+    Before uploading, validates that the file is inside the upload folder, exists,
+    is readable, and (for ``.pdf`` files) starts with ``%PDF-`` magic bytes; refuses
+    unknown item keys and verifies by reading back that the attachment exists on
+    the item.
 
-    Idempotent: a stored attachment with the same title and content type is not
-    re-uploaded.
+    Idempotent: a stored attachment with the same title, content type, and MD5
+    hash is not re-uploaded; a different file under an existing title is refused.
 
     Args:
         item_key: Zotero item key of an existing parent item.
-        path: Local filesystem path readable by the Zotero MCP server (not file bytes).
+        path: Filesystem path inside the configured upload folder (``/uploads``
+            by default, or ``ZOTMCP_UPLOAD_DIR``) — not file bytes.
         title: Display title for the attachment (defaults to ``"Full Text PDF"`` for
             PDFs or the file's basename for other file types).
 

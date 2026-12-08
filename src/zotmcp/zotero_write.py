@@ -11,6 +11,7 @@ Requires env vars:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import mimetypes
@@ -61,6 +62,16 @@ PDF_DOWNLOAD_UA = (
     "academic-library-ingest"
 )
 PDF_MAX_BYTES = 100 * 1024 * 1024  # 100 MB guard against runaway downloads
+
+DEFAULT_UPLOAD_DIR = "/uploads"
+UPLOAD_DIR_ENV = "ZOTMCP_UPLOAD_DIR"
+
+
+def get_upload_dir() -> Path:
+    """Return the resolved directory from which ``upload_attachment`` may read files."""
+    raw = os.environ.get(UPLOAD_DIR_ENV, "").strip() or DEFAULT_UPLOAD_DIR
+    return Path(raw).resolve()
+
 
 # Full text sent to Zotero's fulltext endpoint for a PDF zotmcp itself stored. Zotero
 # clients cap indexing in the same region; the rest of a very long PDF is simply not
@@ -678,19 +689,19 @@ class ZoteroWriter:
         logger.info(f"Linked URL attachment {attachment_key} to {item_key}")
         return {"attachment_key": attachment_key}
 
-    def _existing_stored_pdf(
+    def _find_existing_stored_attachment(
         self,
         item_key: str,
         title: str,
         content_type: Optional[str] = None,
-    ) -> Optional[str]:
-        """Return the key of an existing imported (stored) attachment on the item
-        whose title (and, when known, contentType) matches, else None.
+    ) -> Optional[dict]:
+        """Return ``{"key": ..., "md5": ...}`` for an existing imported (stored)
+        attachment on the item whose title (and, when known, contentType) matches,
+        else None.
 
         Makes the stored-attachment path idempotent: pyzotero's attachment upload
         always POSTs a *new* child item, so without this guard a second call would
-        create a duplicate attachment. We match on title because the stored
-        filename is derived from it.
+        create a duplicate attachment.
         """
         children = self._retry_on_rate_limit(self._zot.children, item_key)
         for child in children:
@@ -709,8 +720,22 @@ class ZoteroWriter:
                     "md5"
                 )  # an empty shell from a failed upload is not a stored file
             ):
-                return child["key"]
+                return {"key": child["key"], "md5": data["md5"]}
         return None
+
+    def _existing_stored_pdf(
+        self,
+        item_key: str,
+        title: str,
+        content_type: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return the key of an existing imported (stored) attachment on the item
+        whose title (and, when known, contentType) matches, else None.
+        """
+        found = self._find_existing_stored_attachment(
+            item_key, title, content_type=content_type
+        )
+        return found["key"] if found else None
 
     def _download_pdf(self, url: str, timeout: float) -> bytes:
         """Download a URL and return its bytes, verifying it is actually a PDF.
@@ -860,7 +885,15 @@ class ZoteroWriter:
         """
         if not path or not path.strip():
             raise ZoteroWriteError("File path must not be empty")
-        p = Path(path)
+        upload_dir = get_upload_dir()
+        raw_path = Path(path)
+        candidate = raw_path if raw_path.is_absolute() else (upload_dir / raw_path)
+        p = candidate.resolve()
+        if p == upload_dir or not p.is_relative_to(upload_dir):
+            raise ZoteroWriteError(
+                f"Path {path!r} resolves to {p}, which is outside the configured "
+                f"upload folder {upload_dir} ({UPLOAD_DIR_ENV})"
+            )
         if not p.exists():
             raise ZoteroWriteError(f"File not found: {path}")
         if not p.is_file():
@@ -904,22 +937,29 @@ class ZoteroWriter:
         if not item or "data" not in item:
             raise ZoteroWriteError(f"Item {item_key} not found")
 
-        existing = self._existing_stored_pdf(
+        content_md5 = hashlib.md5(content).hexdigest()
+        existing = self._find_existing_stored_attachment(
             item_key, effective_title, content_type=content_type
         )
         if existing:
-            logger.info(
-                f"Stored attachment '{effective_title}' already present on {item_key} "
-                f"({existing}); skipping upload"
+            if existing["md5"] == content_md5:
+                logger.info(
+                    f"Stored attachment '{effective_title}' already present on {item_key} "
+                    f"({existing['key']}); skipping upload"
+                )
+                return {
+                    "attachment_key": existing["key"],
+                    "created": False,
+                    "stored": True,
+                    "verified": True,
+                    "bytes": None,
+                    "content_type": content_type,
+                }
+            raise ZoteroWriteError(
+                f"A different stored attachment '{effective_title}' ({existing['key']}) "
+                f"already exists on {item_key} (existing md5={existing['md5']}, "
+                f"new md5={content_md5}); pass a distinct title to upload alongside it"
             )
-            return {
-                "attachment_key": existing,
-                "created": False,
-                "stored": True,
-                "verified": True,
-                "bytes": None,
-                "content_type": content_type,
-            }
 
         if content_type == "application/pdf":
             filename = _safe_pdf_filename(effective_title)
