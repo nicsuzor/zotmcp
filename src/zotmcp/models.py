@@ -318,6 +318,17 @@ class ImportAttachmentOutput(BaseModel):
     content_type: str
 
 
+class UploadAttachmentOutput(BaseModel):
+    """Output of the ``upload_attachment`` tool."""
+
+    attachment_key: str
+    created: bool
+    stored: bool
+    verified: bool
+    bytes: Optional[int] = None
+    content_type: str
+
+
 class ResolveAndCreateOutput(BaseModel):
     """Output of the ``resolve_and_create`` tool."""
 

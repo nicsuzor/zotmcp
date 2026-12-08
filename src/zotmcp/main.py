@@ -87,6 +87,7 @@ from zotmcp.models import (  # noqa: E402
     ResolveAndCreateOutput,
     SearchOutput,
     SimilarItemsOutput,
+    UploadAttachmentOutput,
     VersionInfoOutput,
 )
 from zotmcp.telemetry import StatelessMcpMiddleware, configure_tracing  # noqa: E402
@@ -1413,6 +1414,50 @@ async def import_attachment(
         )
     except Exception as e:
         raise ToolError(f"{e} (item_key={item_key}, url={url})") from e
+
+
+@mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
+async def upload_attachment(
+    item_key: str, path: str, title: str = "Full Text PDF"
+) -> UploadAttachmentOutput:
+    """Attach a local file at ``path`` to an existing Zotero item as a stored (imported_file) attachment.
+
+    Takes a filesystem ``path`` that the server can already read — NOT file bytes
+    or base64 content. In the default container configuration (deploy/Dockerfile,
+    deploy/run.sh), the server can read paths inside the container filesystem
+    (such as ``/tmp``, ``/app/zotmcp``, and ``/chromadb``) plus any host directory
+    explicitly mounted into the container (none is mounted by default for user
+    downloads).
+
+    Before uploading, validates that the file exists, is readable, and (for
+    ``.pdf`` files) starts with ``%PDF-`` magic bytes; refuses unknown item keys
+    and verifies by reading back that the attachment exists on the item.
+
+    Idempotent: a stored attachment with the same title is not re-uploaded.
+
+    Args:
+        item_key: Zotero item key of an existing parent item.
+        path: Local filesystem path readable by the Zotero MCP server (not file bytes).
+        title: Display title for the attachment.
+
+    Returns:
+        {"attachment_key": str, "created": bool, "stored": True, "verified": True,
+         "bytes": int | None, "content_type": str}
+
+    Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
+    """
+    try:
+        writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+
+    try:
+        return await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: writer.add_stored_attachment_from_path(item_key, path, title),
+        )
+    except Exception as e:
+        raise ToolError(f"{e} (item_key={item_key}, path={path})") from e
 
 
 @mcp.tool(annotations=WRITE_ANNOTATIONS)

@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import io
 import logging
+import mimetypes
 import os
 import re
 import shutil
 import tempfile
 import time
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -822,11 +824,120 @@ class ZoteroWriter:
             }
 
         content = self._download_pdf(url, timeout)
+        return self._upload_stored_bytes(
+            item_key=item_key,
+            content=content,
+            title=title,
+            filename=_safe_pdf_filename(title),
+            content_type="application/pdf",
+            index_fulltext=index_fulltext,
+        )
 
+    def add_stored_attachment_from_path(
+        self,
+        item_key: str,
+        path: str,
+        title: str = "Full Text PDF",
+        index_fulltext: bool = False,
+    ) -> dict:
+        """Validate a local file at ``path`` and upload it as a STORED (imported_file) attachment.
+
+        Verifies that the path exists, is a readable regular file, and (for ``.pdf``
+        files) starts with the ``%PDF-`` magic bytes. Verifies ``item_key`` exists in
+        Zotero before uploading, and reads back the item's children after uploading to
+        confirm the attachment exists on the item.
+        """
+        if not path or not path.strip():
+            raise ZoteroWriteError("File path must not be empty")
+        p = Path(path)
+        if not p.exists():
+            raise ZoteroWriteError(f"File not found: {path}")
+        if not p.is_file():
+            raise ZoteroWriteError(f"Path is not a regular file: {path}")
+        try:
+            content = p.read_bytes()
+        except OSError as e:
+            raise ZoteroWriteError(f"Cannot read file {path}: {e}") from e
+        if not content:
+            raise ZoteroWriteError(f"File is empty: {path}")
+        if len(content) > PDF_MAX_BYTES:
+            raise ZoteroWriteError(f"File {path} exceeds {PDF_MAX_BYTES} bytes")
+
+        guessed_type, _ = mimetypes.guess_type(p.name)
+        content_type = guessed_type or "application/octet-stream"
+        if p.suffix.lower() == ".pdf":
+            content_type = "application/pdf"
+
+        if content_type == "application/pdf" and not content.startswith(b"%PDF-"):
+            raise ZoteroWriteError(
+                f"File {path} has a .pdf extension but does not start with %PDF- "
+                f"magic bytes (got {content[:16]!r}); refusing to upload"
+            )
+
+        try:
+            item = self._lookup(self._zot.item, item_key)
+        except ze.ResourceNotFoundError as e:
+            raise ZoteroWriteError(f"Item {item_key} not found") from e
+        if not item or "data" not in item:
+            raise ZoteroWriteError(f"Item {item_key} not found")
+
+        existing = self._existing_stored_pdf(item_key, title)
+        if existing:
+            logger.info(
+                f"Stored attachment '{title}' already present on {item_key} "
+                f"({existing}); skipping upload"
+            )
+            return {
+                "attachment_key": existing,
+                "created": False,
+                "stored": True,
+                "verified": True,
+                "bytes": None,
+                "content_type": content_type,
+            }
+
+        if content_type == "application/pdf":
+            filename = _safe_pdf_filename(title)
+        else:
+            base = re.sub(r"[^\w\-. ]+", "_", p.name.strip())
+            filename = re.sub(r"\s+", " ", base).strip(" ._")[:120] or "attachment"
+
+        out = self._upload_stored_bytes(
+            item_key=item_key,
+            content=content,
+            title=title,
+            filename=filename,
+            content_type=content_type,
+            index_fulltext=index_fulltext,
+        )
+
+        children = self._lookup(self._zot.children, item_key) or []
+        verified = any(
+            c.get("key") == out["attachment_key"]
+            and c.get("data", {}).get("itemType") == "attachment"
+            and str(c.get("data", {}).get("linkMode", "")).startswith("imported")
+            for c in children
+        )
+        if not verified:
+            raise ZoteroWriteError(
+                f"Uploaded attachment {out['attachment_key']} could not be verified on item {item_key}"
+            )
+        out["verified"] = True
+        return out
+
+    def _upload_stored_bytes(
+        self,
+        item_key: str,
+        content: bytes,
+        title: str,
+        filename: str,
+        content_type: str = "application/pdf",
+        index_fulltext: bool = False,
+    ) -> dict:
+        """Upload raw bytes as a stored (imported_file) attachment on ``item_key``."""
         tmpdir = tempfile.mkdtemp(prefix="zotmcp-pdf-")
         attachment_key: Optional[str] = None
         try:
-            filename = _safe_pdf_filename(title)
             with open(os.path.join(tmpdir, filename), "wb") as fh:
                 fh.write(content)
 
@@ -843,7 +954,7 @@ class ZoteroWriter:
                 {
                     "title": title,
                     "filename": filename,
-                    "contentType": "application/pdf",
+                    "contentType": content_type,
                     "parentItem": item_key,
                 }
             )
@@ -887,7 +998,7 @@ class ZoteroWriter:
             )
         attachment_key = entries[0].get("key", attachment_key)
         logger.info(
-            f"Stored PDF attachment {attachment_key} ({len(content)} bytes) "
+            f"Stored attachment {attachment_key} ({len(content)} bytes) "
             f"on {item_key}"
         )
         out = {
@@ -895,9 +1006,9 @@ class ZoteroWriter:
             "created": bool(success),
             "stored": True,
             "bytes": len(content),
-            "content_type": "application/pdf",
+            "content_type": content_type,
         }
-        if index_fulltext and entries:
+        if index_fulltext and entries and content_type == "application/pdf":
             out["fulltext"] = self._write_fulltext(attachment_key, content)
         return out
 
