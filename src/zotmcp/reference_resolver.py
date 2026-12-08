@@ -46,6 +46,7 @@ from zotmcp.source_resolver import (
     ARXIV_PATTERN,
     DEFAULT_EMAIL,
     PaperInfo,
+    _unescape_html,
     resolve_paper,
 )
 from zotmcp.translation import TranslationError, to_metadata, translate
@@ -374,6 +375,13 @@ async def _resolve_doi_like(doi_or_arxiv: str, client, notes) -> Reference:
     try:
         item = await translate(paper.doi or doi_or_arxiv, "search", client=client)
         t_type, t_meta = to_metadata(item)
+        for k in ("title", "publicationTitle"):
+            if isinstance(t_meta.get(k), str):
+                t_meta[k] = _unescape_html(t_meta[k])
+        if isinstance(t_meta.get("fields"), dict):
+            for k in ("journalAbbreviation", "publisher"):
+                if isinstance(t_meta["fields"].get(k), str):
+                    t_meta["fields"][k] = _unescape_html(t_meta["fields"][k])
         # translation-server wins on top-level bibliographic fields, while
         # preserving Crossref's `fields` and `extra` lines that translation-server lacks.
         base_fields = dict(ref.metadata.get("fields") or {})

@@ -791,8 +791,10 @@ class ZoteroWriter:
                 f"Downloaded file from {url} exceeds {PDF_MAX_BYTES} bytes"
             )
         if not content[:5].startswith(b"%PDF"):
+            ct = resp.headers.get("content-type", "")
+            ct_info = f", content-type: {ct}" if ct else ""
             raise ZoteroWriteError(
-                f"Content from {url} is not a PDF (missing %PDF header); "
+                f"Content from {url} is not a PDF (missing %PDF header{ct_info}); "
                 "refusing to store as imported_file"
             )
         return content

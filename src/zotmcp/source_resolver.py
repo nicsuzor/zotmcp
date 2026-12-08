@@ -82,7 +82,8 @@ def _unescape_html(text: str) -> str:
 def _strip_jats_xml(text: str) -> str:
     """Strip JATS/XML tags from Crossref abstracts and unescape HTML entities."""
     stripped = re.sub(r"<[^>]+>", " ", text)
-    return " ".join(_unescape_html(stripped).split())
+    collapsed = " ".join(_unescape_html(stripped).split())
+    return re.sub(r"\s+([.,;:!?])", r"\1", collapsed)
 
 
 def _format_date_parts(dp: dict) -> Optional[str]:
@@ -123,7 +124,7 @@ def _format_license(licenses: list) -> Optional[str]:
 
 async def resolve_paper(
     identifier: str,
-    email: str = DEFAULT_EMAIL,
+    email: Optional[str] = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> PaperInfo:
     """Resolve a paper identifier to metadata + best available PDF URL.
@@ -230,7 +231,7 @@ async def _resolve_arxiv(
 
 async def _resolve_doi(
     doi: str,
-    email: str = DEFAULT_EMAIL,
+    email: Optional[str] = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> PaperInfo:
     """Resolve a DOI via CrossRef + Unpaywall + OpenAlex + Semantic Scholar.
@@ -241,7 +242,12 @@ async def _resolve_doi(
     A shared ``client`` may be passed for connection pooling; it is left open
     for the caller to close. When omitted a client is created and closed here.
     """
-    contact_email = email or os.environ.get("ZOTMCP_CONTACT_EMAIL", DEFAULT_EMAIL)
+    contact_email = (
+        email
+        or os.environ.get("ZOTMCP_CONTACT_EMAIL")
+        or os.environ.get("OPENALEX_EMAIL")
+        or DEFAULT_EMAIL
+    )
     title: str = doi  # fallback if CrossRef fails
     authors: list[str] = []
     creators: list[dict] = []
@@ -303,7 +309,7 @@ async def _resolve_doi(
 
                 title_list = work.get("title") or []
                 if title_list:
-                    title = _unescape_html(title_list[0])
+                    title = _strip_jats_xml(str(title_list[0]))
 
                 for a in work.get("author") or []:
                     if not isinstance(a, dict):

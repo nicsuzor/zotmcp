@@ -1651,6 +1651,7 @@ async def resolve_and_create(
                         ),
                     )
                     pdf_attachment = "stored"
+                    attachment_error = None
                     fulltext = (stored or {}).get("fulltext")
                     stored_url = loc_url
                     stored_source = loc_src

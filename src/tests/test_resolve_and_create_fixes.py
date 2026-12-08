@@ -4,15 +4,17 @@ Crossref field mapping, tool description, and full-record get_item_live read-bac
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 import respx
 
 import zotmcp.main as zm
 from zotmcp.reference_resolver import Reference, resolve_reference
 from zotmcp.source_resolver import resolve_paper
-from zotmcp.zotero_write import ZoteroWriter
+from zotmcp.zotero_write import ZoteroWriteError, ZoteroWriter
 
 TS = "http://translation-server:1969"
 
@@ -271,6 +273,7 @@ async def test_resolve_and_create_tries_fallback_locations_until_one_succeeds():
 
     assert out["status"] == "ok"
     assert out["pdf_attachment"] == "stored"
+    assert out["pdf_attachment_error"] is None
     assert out["pdf_url"] == "https://eprints.example.org/417.pdf"
     assert out["pdf_source"] == "openalex"
     assert len(out["pdf_attempts"]) == 2
@@ -379,3 +382,126 @@ def test_resolve_and_create_description_states_date_rule_and_verified_scope():
     assert "published-print" in doc
     assert "Original Date" in doc
     assert "verified" in doc and "metadata" in doc.lower()
+
+
+def test_download_pdf_surfaces_403_challenge_and_non_pdf_content_type():
+    """_download_pdf surfaces HTTP 403 cf-mitigated headers and HTML content-type."""
+    writer, _ = _make_writer_mock()
+    with respx.mock:
+        respx.get("https://publisher.example/403.pdf").mock(
+            return_value=httpx.Response(
+                403, headers={"cf-mitigated": "challenge"}, text="Just a moment..."
+            )
+        )
+        respx.get("https://publisher.example/landing.pdf").mock(
+            return_value=httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                text="<html/>",
+            )
+        )
+        with pytest.raises(ZoteroWriteError) as exc_403:
+            writer._download_pdf("https://publisher.example/403.pdf", timeout=5.0)
+        assert "403" in str(exc_403.value)
+        assert "cf-mitigated: challenge" in str(exc_403.value)
+
+        with pytest.raises(ZoteroWriteError) as exc_html:
+            writer._download_pdf("https://publisher.example/landing.pdf", timeout=5.0)
+        assert "missing %PDF header" in str(exc_html.value)
+        assert "text/html" in str(exc_html.value)
+
+
+def test_create_item_routes_non_template_crossref_fields_to_extra():
+    """create_item places Crossref fields absent from journalArticle template into Extra."""
+    writer, z = _make_writer_mock()
+    z.item_template.return_value = {
+        "itemType": "journalArticle",
+        "title": "",
+        "creators": [],
+        "date": "",
+        "DOI": "",
+        "url": "",
+        "abstractNote": "",
+        "publicationTitle": "",
+        "ISSN": "",
+        "journalAbbreviation": "",
+        "language": "",
+        "rights": "",
+        "accessDate": "",
+        "libraryCatalog": "",
+        "extra": "",
+        "tags": [],
+        "citationKey": "",
+    }
+    z.create_items.return_value = {"success": {"0": "ITEM1"}}
+    z.item.return_value = {
+        "key": "ITEM1",
+        "version": 1,
+        "data": {"key": "ITEM1", "version": 1, "title": "T", "tags": []},
+    }
+
+    out = writer.create_item(
+        "journalArticle",
+        {
+            "title": "T",
+            "creators": [
+                {"firstName": "Jane", "lastName": "Doe", "creatorType": "author"}
+            ],
+            "date": "2025-03",
+            "extra": "Original Date: 2024-09-04",
+            "fields": {
+                "publisher": "Wiley",
+                "ISSN": "1944-2866",
+                "journalAbbreviation": "Policy & Internet",
+                "language": "en",
+                "rights": "CC BY-NC-ND 4.0 (vor)",
+                "libraryCatalog": "Crossref",
+            },
+        },
+        dedupe_by="none",
+    )
+
+    assert "publisher" in out["fields_in_extra"]
+    sent_payload = z.create_items.call_args[0][0][0]
+    assert "publisher: Wiley" in sent_payload["extra"]
+    assert "Original Date: 2024-09-04" in sent_payload["extra"]
+    assert sent_payload["ISSN"] == "1944-2866"
+    assert sent_payload["journalAbbreviation"] == "Policy & Internet"
+    assert sent_payload["libraryCatalog"] == "Crossref"
+
+
+@pytest.mark.slow
+async def test_live_resolve_paper_poi3_and_acm():
+    """Live API test: Crossref + Unpaywall + OpenAlex for 10.1002/poi3.417 and 10.1145/3630106.3658960."""
+    p1 = await resolve_paper("10.1002/poi3.417")
+    assert p1.publisher == "Wiley"
+    assert p1.journal_abbreviation == "Policy & Internet"
+    assert p1.issn == "1944-2866"
+    assert len(p1.pdf_locations) >= 1
+
+    p2 = await resolve_paper("10.1145/3630106.3658960")
+    assert p2.title
+    assert p2.library_catalog == "Crossref"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ZOTERO_API_KEY") or not os.environ.get("ZOTERO_LIBRARY_ID"),
+    reason="ZOTERO_API_KEY and ZOTERO_LIBRARY_ID required for live Zotero write test",
+)
+async def test_live_resolve_and_create_and_full_readback():
+    """Live Zotero test: create item from DOI, verify full read-back, then delete."""
+    writer = ZoteroWriter()
+    out = await zm.resolve_and_create.fn(
+        identifier="10.1145/3630106.3658960",
+        incoming_tag="test/resolve-and-create-live",
+        store_pdf=False,
+    )
+    key = out["item_key"]
+    try:
+        full = await zm.get_item_live.fn(item_key=key, full=True)
+        assert full["key"] == key
+        assert "libraryCatalog" in full
+    finally:
+        if out.get("created") and key:
+            item = writer._zot.item(key)
+            writer._zot.delete_item(item)
