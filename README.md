@@ -43,6 +43,8 @@ For the full record on a specific paper, call `get_paper_details(paper_id)`. For
       "zotmcp": {"type": "stdio","command": "docker","args": ["run","--rm","-v","/home/$USER/.config/gcloud:/root/.config/gcloud:ro","-i","us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:latest"]}
   ```
 
+Local file uploads via `upload_attachment` read from `/uploads` (configurable via `ZOTMCP_UPLOAD_DIR`).
+
 ### Normal setup
 
 1. **Get access**:

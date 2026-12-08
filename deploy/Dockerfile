@@ -46,7 +46,8 @@ EXPOSE 8024
 COPY deploy/entrypoint.sh /entrypoint.sh
 COPY deploy/sync-chromadb.sh /usr/local/bin/sync-chromadb.sh
 RUN chmod +x /entrypoint.sh /usr/local/bin/sync-chromadb.sh \
- && ln -s /usr/local/bin/sync-chromadb.sh /usr/local/bin/sync-chromadb
+ && ln -s /usr/local/bin/sync-chromadb.sh /usr/local/bin/sync-chromadb \
+ && mkdir -p /uploads && chmod 755 /uploads
 
 # Declare the ChromaDB mount point so docker creates an empty anonymous volume
 # if the caller forgets to mount a named one — but the entrypoint will fail

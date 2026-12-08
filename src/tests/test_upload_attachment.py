@@ -204,6 +204,19 @@ class TestUploadAttachmentFromPath:
         monkeypatch.delenv("ZOTMCP_UPLOAD_DIR", raising=False)
         assert get_upload_dir() == Path("/uploads").resolve()
 
+    @pytest.mark.parametrize("raw_dir", ["/", "///", "/tmp/.."])
+    def test_rejects_root_upload_dir(self, monkeypatch, raw_dir):
+        """An upload folder that resolves to '/' is refused with a clear error."""
+        monkeypatch.setenv("ZOTMCP_UPLOAD_DIR", raw_dir)
+        with pytest.raises(ZoteroWriteError, match="filesystem root '/'"):
+            get_upload_dir()
+
+        writer, mock_zot = _make_writer()
+        with pytest.raises(ZoteroWriteError, match="filesystem root '/'"):
+            writer.add_stored_attachment_from_path("PARENTKEY", "/etc/passwd")
+        mock_zot.create_items.assert_not_called()
+        mock_zot.upload_attachments.assert_not_called()
+
     @pytest.mark.skipif(os.geteuid() == 0, reason="root can read chmod 000 files")
     def test_rejects_unreadable_path(self, tmp_path):
         """An unreadable file is refused with a clear error."""
