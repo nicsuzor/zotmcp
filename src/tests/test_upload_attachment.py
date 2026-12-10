@@ -10,12 +10,16 @@ import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastmcp.exceptions import ToolError
 from pyzotero import zotero_errors as ze
 
 import zotmcp.main as zm
+from tests.test_fulltext_taglist_isbn import make_pdf
 from tests.test_zotero_write import PDF_BYTES, _make_writer, _stage_upload
+from zotmcp.models import ImportAttachmentOutput, UploadAttachmentOutput
 from zotmcp.zotero_write import ZoteroWriteError, ZoteroWriter, get_upload_dir
 
 
@@ -330,8 +334,9 @@ class TestUploadAttachmentTool:
 
         assert res["attachment_key"] == "ATTACHKEY"
         assert res["verified"] is True
+        assert res["fulltext"] is None
         writer.add_stored_attachment_from_path.assert_called_once_with(
-            "AQC9NSRB", str(pdf_file), title=None
+            "AQC9NSRB", str(pdf_file), title=None, index_fulltext=True
         )
 
     async def test_mcp_tool_wraps_errors_in_tool_error(self):
@@ -349,6 +354,138 @@ class TestUploadAttachmentTool:
         assert "not file bytes" in doc.lower() or "not bytes" in doc.lower()
         assert "/uploads" in doc
         assert "ZOTMCP_UPLOAD_DIR" in doc
+
+    async def test_upload_attachment_defaults_index_fulltext_true_and_surfaces_status(
+        self, tmp_path, monkeypatch
+    ):
+        """upload_attachment indexes PDF fulltext by default and surfaces fulltext in output."""
+        monkeypatch.setenv("ZOTMCP_UPLOAD_DIR", str(tmp_path))
+        pdf_bytes = make_pdf(["Distinctive upload phrase"])
+        pdf_file = tmp_path / "indexed.pdf"
+        pdf_file.write_bytes(pdf_bytes)
+
+        writer, mock_zot = _make_writer()
+        _stage_parent(mock_zot, "AQC9NSRB")
+        _stage_upload(mock_zot, success=[{"key": "ATTACHIDX"}])
+        mock_zot.children.side_effect = [
+            [],
+            [
+                {
+                    "key": "ATTACHIDX",
+                    "data": {
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "title": "Full Text PDF",
+                        "filename": "Full Text PDF.pdf",
+                        "contentType": "application/pdf",
+                        "md5": "abc123",
+                    },
+                }
+            ],
+        ]
+        mock_zot.fulltext_item.side_effect = ze.ResourceNotFoundError("404")
+
+        with patch.object(zm, "_get_writer", return_value=writer):
+            res = await zm.upload_attachment.fn("AQC9NSRB", str(pdf_file))
+
+        validated = UploadAttachmentOutput.model_validate(res).model_dump()
+        assert validated["attachment_key"] == "ATTACHIDX"
+        assert validated["fulltext"]["status"] == "indexed"
+        assert (
+            "Distinctive upload phrase"
+            in mock_zot.set_fulltext.call_args[0][1]["content"]
+        )
+
+    async def test_upload_attachment_honors_index_fulltext_false_override(
+        self, tmp_path, monkeypatch
+    ):
+        """upload_attachment allows explicit index_fulltext=False to skip indexing."""
+        monkeypatch.setenv("ZOTMCP_UPLOAD_DIR", str(tmp_path))
+        pdf_bytes = make_pdf(["Unindexed upload phrase"])
+        pdf_file = tmp_path / "unindexed.pdf"
+        pdf_file.write_bytes(pdf_bytes)
+
+        writer, mock_zot = _make_writer()
+        _stage_parent(mock_zot, "AQC9NSRB")
+        _stage_upload(mock_zot, success=[{"key": "ATTACHNOIDX"}])
+        mock_zot.children.side_effect = [
+            [],
+            [
+                {
+                    "key": "ATTACHNOIDX",
+                    "data": {
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "title": "Full Text PDF",
+                        "filename": "Full Text PDF.pdf",
+                        "contentType": "application/pdf",
+                        "md5": "abc123",
+                    },
+                }
+            ],
+        ]
+
+        with patch.object(zm, "_get_writer", return_value=writer):
+            res = await zm.upload_attachment.fn(
+                "AQC9NSRB", str(pdf_file), index_fulltext=False
+            )
+
+        validated = UploadAttachmentOutput.model_validate(res).model_dump()
+        mock_zot.set_fulltext.assert_not_called()
+        mock_zot.fulltext_item.assert_not_called()
+        assert validated["fulltext"] is None
+
+    async def test_import_attachment_defaults_index_fulltext_true_and_surfaces_status(
+        self,
+    ):
+        """import_attachment indexes PDF fulltext by default and surfaces fulltext in output."""
+        pdf_bytes = make_pdf(["Distinctive import phrase"])
+        writer, mock_zot = _make_writer()
+        mock_zot.children.return_value = []
+        _stage_upload(mock_zot, success=[{"key": "IMPATTACH"}])
+        mock_zot.fulltext_item.side_effect = ze.ResourceNotFoundError("404")
+
+        with (
+            respx.mock,
+            patch.object(zm, "_get_writer", return_value=writer),
+        ):
+            respx.get("https://example.com/paper.pdf").mock(
+                return_value=httpx.Response(200, content=pdf_bytes)
+            )
+            res = await zm.import_attachment.fn(
+                "AQC9NSRB", "https://example.com/paper.pdf"
+            )
+
+        validated = ImportAttachmentOutput.model_validate(res).model_dump()
+        assert validated["attachment_key"] == "IMPATTACH"
+        assert validated["fulltext"]["status"] == "indexed"
+        assert (
+            "Distinctive import phrase"
+            in mock_zot.set_fulltext.call_args[0][1]["content"]
+        )
+
+    async def test_import_attachment_honors_index_fulltext_false_override(self):
+        """import_attachment allows explicit index_fulltext=False to skip indexing."""
+        pdf_bytes = make_pdf(["Skipped import phrase"])
+        writer, mock_zot = _make_writer()
+        mock_zot.children.return_value = []
+        _stage_upload(mock_zot, success=[{"key": "IMPNOIDX"}])
+
+        with (
+            respx.mock,
+            patch.object(zm, "_get_writer", return_value=writer),
+        ):
+            respx.get("https://example.com/paper.pdf").mock(
+                return_value=httpx.Response(200, content=pdf_bytes)
+            )
+            res = await zm.import_attachment.fn(
+                "AQC9NSRB", "https://example.com/paper.pdf", index_fulltext=False
+            )
+
+        validated = ImportAttachmentOutput.model_validate(res).model_dump()
+        mock_zot.set_fulltext.assert_not_called()
+        mock_zot.fulltext_item.assert_not_called()
+        assert validated["fulltext"] is None
 
 
 @pytest.mark.skipif(

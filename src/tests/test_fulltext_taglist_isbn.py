@@ -180,12 +180,24 @@ async def test_resolve_and_create_indexes_only_a_pdf_stored_for_a_new_item():
     )
     assert out["fulltext"]["status"] == "indexed" and out["pdf_attachment"] == "stored"
 
-    # an item that was already in the library gets no attachment, so no full text
+    # an item already in the library with a stored PDF gets no attachment or full text
     writer.reset_mock()
     writer.create_item.return_value = {
         "item_key": "OLD",
         "created": False,
         "existing_key": "OLD",
+    }
+    writer.read_item.return_value = {
+        "key": "OLD",
+        "children": [
+            {
+                "key": "ATTOLD",
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "application/pdf",
+                "md5": "abc",
+            }
+        ],
     }
     with (
         patch("zotmcp.reference_resolver.resolve_reference", fake),

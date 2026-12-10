@@ -51,26 +51,36 @@ Check `"status"` and `"pdf_attachment"` in the response (`verified` /
   will enter ChromaDB on the next vectorization sync.
 - `status="partial"`, `pdf_attachment="linked"` — all OA PDF locations failed
   (for example due to HTTP 403 bot challenges or HTML landing pages). The item
-  was created and linked as metadata-only, and `notes` / `pdf_attempts` record
-  each failed URL and advise passing a manually downloaded PDF to
-  `upload_attachment`.
+  has metadata and a `linked_url` link (`notes` / `pdf_attempts` record each
+  failed URL and advise passing a manually downloaded PDF to
+  `upload_attachment`).
 - `pdf_attachment="skipped_existing_item"` — the reference already existed in
-  the library; the existing item was returned untouched with `pdf_url` so you
-  can attach deliberately if needed.
+  the library **and** already had a stored `imported_file`/`imported_url` PDF
+  attachment (or `store_pdf=False`); existing items and attachments are left
+  untouched without duplicating the PDF. If an existing matched item lacks a
+  stored PDF when `store_pdf=True`, `resolve_and_create` attempts OA PDF
+  retrieval across candidate locations and attaches it additively
+  (`index_fulltext=True`), returning `status="ok"` (`pdf_attachment="stored"`) or
+  `status="partial"` (`pdf_attachment="linked"`).
 - `pdf_attachment="none"` — no OA PDF URL was resolved (`status="ok"`,
-  metadata-only).
+  metadata-only) or both stored upload and fallback linking failed
+  (`status="partial"`).
 - `status="needs_review"` — unconfirmed or conflicting ISBN candidates; no item
   was created (`candidates` lists each source's record).
 
 ### Attaching a PDF to an existing or partial item
 
 - **From a direct URL** — `import_attachment(item_key="<KEY>", url="<pdf-url>", title="Full Text PDF")`
-  downloads the PDF, checks `%PDF-` magic bytes, and uploads it as an
-  `imported_file` attachment (idempotent by title).
+  downloads the PDF, checks `%PDF-` magic bytes, uploads it as an
+  `imported_file` attachment (idempotent by title), and writes extracted text to
+  Zotero's full-text endpoint by default (`index_fulltext=True`, overridable
+  with `index_fulltext=False`; status reported in `fulltext`).
 - **From a local file** — `upload_attachment(item_key="<KEY>", path="/uploads/<file>.pdf", title="Full Text PDF")`
   uploads a PDF staged inside the server's configured upload directory
-  (`/uploads` by default, configurable via `ZOTMCP_UPLOAD_DIR`). Paths escaping
-  that directory (including `..` traversal and external symlinks) are refused,
+  (`/uploads` by default, configurable via `ZOTMCP_UPLOAD_DIR`), indexing its
+  full text by default (`index_fulltext=True`, overridable with
+  `index_fulltext=False`; status reported in `fulltext`). Paths escaping that
+  directory (including `..` traversal and external symlinks) are refused,
   `.pdf` files must start with `%PDF-`, and upload success is verified via API
   read-back (idempotent by title, content type, and MD5 hash).
 

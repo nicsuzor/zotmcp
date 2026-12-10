@@ -35,6 +35,18 @@ async def test_matched_existing_item_gets_no_attachment_and_no_modification():
         "existing_key": "WGR3855R",
         "matched_by": "doi",
     }
+    writer.read_item.return_value = {
+        "key": "WGR3855R",
+        "children": [
+            {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "application/pdf",
+                "md5": "abc",
+            }
+        ],
+    }
 
     async def fake_resolve(identifier, **kw):
         return _paper()
@@ -49,7 +61,42 @@ async def test_matched_existing_item_gets_no_attachment_and_no_modification():
     assert out["created"] is False and out["pdf_attachment"] == "skipped_existing_item"
     writer.add_stored_attachment_from_url.assert_not_called()
     writer.add_attachment_from_url.assert_not_called()
+    writer.update_item.assert_not_called()
+    writer.delete_item.assert_not_called()
     assert writer.create_item.call_args.kwargs["dedupe_by"] == "match"
+
+
+async def test_matched_existing_item_without_pdf_attaches_additively_only():
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "WGR3855R",
+        "created": False,
+        "existing_key": "WGR3855R",
+        "matched_by": "doi",
+    }
+    writer.read_item.return_value = {"key": "WGR3855R", "children": []}
+    writer.add_stored_attachment_from_url.return_value = {
+        "attachment_key": "ATTNEW",
+        "fulltext": {"status": "indexed", "chars": 10},
+    }
+
+    async def fake_resolve(identifier, **kw):
+        return _paper()
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_paper", fake_resolve),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await _call(
+            zm.resolve_and_create, identifier="10.1080/1369118X.2019.1573914"
+        )
+    assert out["created"] is False and out["pdf_attachment"] == "stored"
+    writer.add_stored_attachment_from_url.assert_called_once_with(
+        "WGR3855R", "https://example.com/p.pdf", "Full Text PDF", index_fulltext=True
+    )
+    writer.update_item.assert_not_called()
+    writer.add_tags.assert_not_called()
+    writer.delete_item.assert_not_called()
 
 
 async def test_create_item_tool_passes_structured_fields_and_dedupe_mode():

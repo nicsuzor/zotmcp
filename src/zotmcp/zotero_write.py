@@ -146,6 +146,23 @@ class ZoteroWriteError(Exception):
         self.status_code = status_code
 
 
+def is_stored_pdf_attachment(child: dict) -> bool:
+    """Return True if a child attachment dict represents a stored PDF attachment."""
+    data = child.get("data", child) if isinstance(child, dict) else {}
+    if not isinstance(data, dict):
+        return False
+    if data.get("itemType") != "attachment":
+        return False
+    if data.get("linkMode") not in ("imported_file", "imported_url"):
+        return False
+    content_type = str(data.get("contentType") or "").strip().lower()
+    if content_type:
+        return content_type == "application/pdf" or "pdf" in content_type
+    filename = str(data.get("filename") or "").strip().lower()
+    title = str(data.get("title") or "").strip().lower()
+    return filename.endswith(".pdf") or title.endswith(".pdf") or "pdf" in title
+
+
 class ZoteroWriter:
     """Thin pyzotero wrapper for write operations. Initialised from env vars."""
 
@@ -389,6 +406,7 @@ class ZoteroWriter:
                     "contentType": c["data"].get("contentType"),
                     "filename": c["data"].get("filename"),
                     "md5": c["data"].get("md5"),
+                    "url": c["data"].get("url"),
                 }
                 for c in children
             ],
@@ -997,8 +1015,9 @@ class ZoteroWriter:
             timeout: HTTP timeout in seconds.
             index_fulltext: after a NEW upload, also send the PDF's extracted text to
                 Zotero's fulltext endpoint so Zotero's full-text search finds the item.
-                Only the add path for items zotmcp itself just created sets this;
-                the result carries ``fulltext``.
+                MCP tools (``import_attachment``, ``upload_attachment``,
+                ``resolve_and_create``) enable this by default; the result carries
+                ``fulltext`` when indexed.
 
         Returns:
             {"attachment_key": str, "created": bool, "stored": True,
@@ -1044,7 +1063,9 @@ class ZoteroWriter:
         Verifies that the path exists, is a readable regular file, and (for ``.pdf``
         files) starts with the ``%PDF-`` magic bytes. Verifies ``item_key`` exists in
         Zotero before uploading, and reads back the item's children after uploading to
-        confirm the attachment exists on the item.
+        confirm the attachment exists on the item. When ``index_fulltext=True`` and
+        a new PDF is uploaded, extracted text is also written to Zotero's fulltext
+        endpoint and reported in ``fulltext``.
         """
         if not path or not path.strip():
             raise ZoteroWriteError("File path must not be empty")

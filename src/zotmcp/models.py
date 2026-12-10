@@ -345,6 +345,7 @@ class ImportAttachmentOutput(BaseModel):
     stored: bool
     bytes: Optional[int] = None
     content_type: str
+    fulltext: Optional[dict] = None
 
 
 class UploadAttachmentOutput(BaseModel):
@@ -356,6 +357,7 @@ class UploadAttachmentOutput(BaseModel):
     verified: bool
     bytes: Optional[int] = None
     content_type: str
+    fulltext: Optional[dict] = None
 
 
 class ResolveAndCreateOutput(BaseModel):

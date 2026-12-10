@@ -1522,15 +1522,17 @@ async def link_attachment(
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 async def import_attachment(
-    item_key: str, url: str, title: str = "Full Text PDF"
+    item_key: str,
+    url: str,
+    title: str = "Full Text PDF",
+    index_fulltext: bool = True,
 ) -> ImportAttachmentOutput:
     """Download a PDF and upload it as a STORED (imported_file) attachment.
 
     Unlike link_attachment (which only stores a URL link), this uploads the actual
-    file bytes so Zotero text-extracts the PDF. Text extraction is the prerequisite
-    for the item entering the full-text semantic index on the next vectorization
-    sync — so this is the tool to use when you want an added paper to become
-    searchable by its full text, not just its metadata.
+    file bytes so Zotero text-extracts the PDF and (when ``index_fulltext=True``,
+    the default) writes extracted text to Zotero's full-text endpoint for immediate
+    ``qmode="everything"`` search before the next vectorization sync.
 
     Idempotent: a stored attachment with the same title is not re-uploaded.
 
@@ -1538,10 +1540,13 @@ async def import_attachment(
         item_key: Zotero item key (the parent item).
         url: URL of the PDF (arXiv / Unpaywall / Semantic Scholar / publisher).
         title: Display title for the attachment.
+        index_fulltext: If True (default), send extracted PDF text to Zotero's
+            fulltext endpoint on new uploads and surface status in ``fulltext``.
 
     Returns:
         {"attachment_key": str, "created": bool, "stored": True,
-         "bytes": int | None, "content_type": "application/pdf"}
+         "bytes": int | None, "content_type": "application/pdf",
+         "fulltext": dict | None}
 
     Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
     """
@@ -1551,16 +1556,25 @@ async def import_attachment(
         raise ToolError(str(e)) from e
 
     try:
-        return await asyncio.get_event_loop().run_in_executor(
-            None, lambda: writer.add_stored_attachment_from_url(item_key, url, title)
+        res = await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: writer.add_stored_attachment_from_url(
+                item_key, url, title, index_fulltext=index_fulltext
+            ),
         )
+        out = dict(res)
+        out.setdefault("fulltext", None)
+        return out
     except Exception as e:
         raise ToolError(f"{e} (item_key={item_key}, url={url})") from e
 
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
 async def upload_attachment(
-    item_key: str, path: str, title: Optional[str] = None
+    item_key: str,
+    path: str,
+    title: Optional[str] = None,
+    index_fulltext: bool = True,
 ) -> UploadAttachmentOutput:
     """Attach a local file at ``path`` to an existing Zotero item as a stored (imported_file) attachment.
 
@@ -1572,7 +1586,8 @@ async def upload_attachment(
     Before uploading, validates that the file is inside the upload folder, exists,
     is readable, and (for ``.pdf`` files) starts with ``%PDF-`` magic bytes; refuses
     unknown item keys and verifies by reading back that the attachment exists on
-    the item.
+    the item. When ``index_fulltext=True`` (the default) and a new PDF is uploaded,
+    extracted text is sent to Zotero's full-text endpoint and reported in ``fulltext``.
 
     Idempotent: a stored attachment with the same title, content type, and MD5
     hash is not re-uploaded; a different file under an existing title is refused.
@@ -1583,10 +1598,12 @@ async def upload_attachment(
             by default, or ``ZOTMCP_UPLOAD_DIR``) — not file bytes.
         title: Display title for the attachment (defaults to ``"Full Text PDF"`` for
             PDFs or the file's basename for other file types).
+        index_fulltext: If True (default), send extracted PDF text to Zotero's
+            fulltext endpoint on new PDF uploads and surface status in ``fulltext``.
 
     Returns:
         {"attachment_key": str, "created": bool, "stored": True, "verified": True,
-         "bytes": int | None, "content_type": str}
+         "bytes": int | None, "content_type": str, "fulltext": dict | None}
 
     Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
     """
@@ -1596,10 +1613,15 @@ async def upload_attachment(
         raise ToolError(str(e)) from e
 
     try:
-        return await asyncio.get_event_loop().run_in_executor(
+        res = await asyncio.get_event_loop().run_in_executor(
             None,
-            lambda: writer.add_stored_attachment_from_path(item_key, path, title=title),
+            lambda: writer.add_stored_attachment_from_path(
+                item_key, path, title=title, index_fulltext=index_fulltext
+            ),
         )
+        out = dict(res)
+        out.setdefault("fulltext", None)
+        return out
     except Exception as e:
         raise ToolError(f"{e} (item_key={item_key}, path={path})") from e
 
@@ -1642,16 +1664,21 @@ async def resolve_and_create(
                      confirms it the record is built from the citation text and tagged
                      ``zotmcp-review/citation-only``.
 
-    The matcher then runs (see create_item): an existing item is returned untouched;
-    a fuzzy match creates a new item tagged ``zotmcp-review/possible-duplicate``.
-    A reference that is already in the library gets no attachment (the existing item
-    is not modified): the result says ``pdf_attachment: "skipped_existing_item"`` and
-    returns ``pdf_url`` so the caller can attach deliberately.
+    The matcher then runs (see create_item): existing item fields/tags are never
+    modified or deleted; a fuzzy match creates a new item tagged
+    ``zotmcp-review/possible-duplicate``. When a confident match already exists
+    and ``store_pdf=True``, resolve_and_create inspects its children: if it already
+    has a stored PDF attachment (``imported_file`` / ``imported_url``), it skips
+    cleanly with ``pdf_attachment: "skipped_existing_item"``; if it lacks a stored
+    PDF, it tries OA PDF locations additively (``index_fulltext=True``) or falls
+    back to ``linked_url`` with ``status: "partial"`` without altering or deleting
+    existing attachments.
 
     If ZOTERO_API_KEY/ZOTERO_LIBRARY_ID are not set, returns resolution metadata
     only (no Zotero write) — useful for testing the pipeline.
 
-    When store_pdf=True (default) and OA PDF locations are found for a NEW item,
+    When store_pdf=True (default) and OA PDF locations are found (for a new item
+    or an existing item lacking a stored PDF),
     every open-access location from Unpaywall, OpenAlex (``locations[]``), and
     Semantic Scholar is tried in order to upload the PDF bytes as a STORED
     (imported_file) attachment so Zotero text-extracts it. If all locations fail,
@@ -1659,7 +1686,8 @@ async def resolve_and_create(
     ``status: "partial"``, and records an explicit warning in ``notes`` with the
     cause, the locations tried, and a notice that the item will not be full-text
     indexed (so the caller can hand a manually downloaded file to
-    ``upload_attachment``); store_pdf=False forces the linked_url path.
+    ``upload_attachment``); store_pdf=False forces the linked_url path on new
+    items and leaves existing items untouched.
 
     Note on ``verified``: ``verified`` (and ``metadata_verified``) indicates ONLY
     that the bibliographic metadata was confirmed by an external source; it does
@@ -1688,6 +1716,7 @@ async def resolve_and_create(
         ResolutionError,
         resolve_reference,
     )
+    from zotmcp.zotero_write import is_stored_pdf_attachment
 
     try:
         ref = await resolve_reference(
@@ -1756,10 +1785,10 @@ async def resolve_and_create(
 
     item_key = result["item_key"]
 
-    # Attach PDF if available. Try every OA PDF location in order for a STORED
-    # attachment (uploads bytes -> Zotero text-extracts -> full-text searchable).
-    # Fall back to a linked_url attachment if all fail, and report `status: "partial"`
-    # with an explicit warning in `notes`. Never attach to an item that already existed.
+    # Attach PDF if available. For existing items when store_pdf=True, skip if
+    # a stored PDF (imported_file/imported_url) is already attached; otherwise try
+    # every OA PDF location additively without modifying/deleting existing items
+    # or attachments. Fall back to linked_url if all fail and report `status: "partial"`.
     locations = list(getattr(ref, "pdf_locations", None) or [])
     if ref.pdf_url and not any(loc.get("url") == ref.pdf_url for loc in locations):
         locations.insert(0, {"url": ref.pdf_url, "source": ref.pdf_source})
@@ -1772,11 +1801,33 @@ async def resolve_and_create(
     stored_source = ref.pdf_source
     notes = list(ref.notes)
 
+    existing_children: list[dict] = []
+    skip_existing_attachment = False
+    attempted_pdf_storage = False
+    loop = asyncio.get_event_loop()
+
     if locations and not result["created"]:
-        pdf_attachment = "skipped_existing_item"
-    elif locations:
-        loop = asyncio.get_event_loop()
+        if not store_pdf:
+            skip_existing_attachment = True
+            pdf_attachment = "skipped_existing_item"
+        else:
+            try:
+                existing_record = await loop.run_in_executor(
+                    None, lambda: writer.read_item(item_key)
+                )
+            except Exception as e:
+                raise ToolError(
+                    f"Failed to inspect existing item {item_key} attachments: {e}"
+                ) from e
+            if isinstance(existing_record, dict):
+                existing_children = list(existing_record.get("children") or [])
+            if any(is_stored_pdf_attachment(c) for c in existing_children):
+                skip_existing_attachment = True
+                pdf_attachment = "skipped_existing_item"
+
+    if locations and not skip_existing_attachment:
         if store_pdf:
+            attempted_pdf_storage = True
             for loc in locations:
                 loc_url = loc["url"]
                 loc_src = loc.get("source")
@@ -1812,18 +1863,28 @@ async def resolve_and_create(
                     )
         if pdf_attachment != "stored":
             link_url = ref.pdf_url or locations[0]["url"]
-            try:
-                await loop.run_in_executor(
-                    None,
-                    lambda u=link_url: writer.add_attachment_from_url(
-                        item_key, u, "PDF"
-                    ),
-                )
+            already_linked = any(
+                isinstance(c, dict)
+                and c.get("itemType") == "attachment"
+                and c.get("linkMode") == "linked_url"
+                and c.get("url") == link_url
+                for c in existing_children
+            )
+            if already_linked:
                 pdf_attachment = "linked"
-            except Exception as e:
-                logger.warning(f"Failed to link PDF attachment for {item_key}: {e}")
+            else:
+                try:
+                    await loop.run_in_executor(
+                        None,
+                        lambda u=link_url: writer.add_attachment_from_url(
+                            item_key, u, "PDF"
+                        ),
+                    )
+                    pdf_attachment = "linked"
+                except Exception as e:
+                    logger.warning(f"Failed to link PDF attachment for {item_key}: {e}")
 
-    if store_pdf and result["created"] and locations and pdf_attachment != "stored":
+    if attempted_pdf_storage and pdf_attachment != "stored":
         status = "partial"
         tried_summary = "; ".join(
             f"{a.get('source') or 'unknown'}: {a['url']} ({a.get('error') or a['status']})"

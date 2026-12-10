@@ -11,8 +11,10 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 import respx
+from fastmcp.exceptions import ToolError
 
 import zotmcp.main as zm
+from tests.test_fulltext_taglist_isbn import make_pdf
 from zotmcp.reference_resolver import Reference, resolve_reference
 from zotmcp.source_resolver import resolve_paper
 from zotmcp.zotero_write import ZoteroWriteError, ZoteroWriter
@@ -593,6 +595,383 @@ def test_create_item_routes_non_template_crossref_fields_to_extra():
     assert sent_payload["ISSN"] == "1944-2866"
     assert sent_payload["journalAbbreviation"] == "Policy & Internet"
     assert sent_payload["libraryCatalog"] == "Crossref"
+
+
+async def test_resolve_and_create_existing_item_without_stored_pdf_attaches_additively():
+    """Confident existing-item match lacking a stored PDF tries OA URLs and attaches additively."""
+    from pyzotero import zotero_errors as ze
+
+    pdf_bytes = make_pdf(["Additive existing item body phrase"])
+    writer, z = _make_writer_mock()
+    existing_parent = {
+        "key": "OLD1",
+        "version": 4,
+        "data": {
+            "key": "OLD1",
+            "version": 4,
+            "itemType": "journalArticle",
+            "title": "Existing Article",
+            "DOI": "10.1002/poi3.417",
+            "tags": [{"tag": "keep-existing-tag"}],
+        },
+    }
+    z.items.return_value = [existing_parent]
+    z.item.return_value = existing_parent
+    existing_link = {
+        "key": "LINKOLD",
+        "data": {
+            "itemType": "attachment",
+            "linkMode": "linked_url",
+            "url": "https://example.org/old-link",
+            "title": "PDF",
+        },
+    }
+    z.children.return_value = [existing_link]
+    z.item_template.return_value = {
+        "itemType": "attachment",
+        "linkMode": "imported_file",
+        "title": "",
+        "filename": "",
+        "contentType": "",
+        "parentItem": "",
+        "tags": [],
+    }
+    z.create_items.return_value = {"success": {"0": "ATTADD"}, "failed": {}}
+    z.upload_attachments.return_value = {
+        "success": [{"key": "ATTADD"}],
+        "failure": [],
+        "unchanged": [],
+    }
+    z.fulltext_item.side_effect = ze.ResourceNotFoundError("404")
+
+    ref = Reference(
+        "journalArticle",
+        {"title": "Existing Article", "creators": [], "doi": "10.1002/poi3.417"},
+        pdf_url="https://publisher.example/403.pdf",
+        pdf_source="unpaywall",
+        pdf_locations=[
+            {"url": "https://publisher.example/403.pdf", "source": "unpaywall"},
+            {"url": "https://repo.example/good.pdf", "source": "openalex"},
+        ],
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        respx.mock,
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        respx.get("https://publisher.example/403.pdf").mock(
+            return_value=httpx.Response(403, text="Forbidden")
+        )
+        respx.get("https://repo.example/good.pdf").mock(
+            return_value=httpx.Response(200, content=pdf_bytes)
+        )
+        out = await zm.resolve_and_create.fn(identifier="10.1002/poi3.417")
+
+    assert out["created"] is False
+    assert out["item_key"] == "OLD1"
+    assert out["existing_key"] == "OLD1"
+    assert out["status"] == "ok"
+    assert out["pdf_attachment"] == "stored"
+    assert out["pdf_url"] == "https://repo.example/good.pdf"
+    assert out["pdf_source"] == "openalex"
+    assert out["fulltext"]["status"] == "indexed"
+    assert [a["status"] for a in out["pdf_attempts"]] == ["failed", "stored"]
+    z.update_item.assert_not_called()
+    z.delete_item.assert_not_called()
+
+
+async def test_resolve_and_create_existing_item_html_snapshot_does_not_block_pdf():
+    """An imported_url text/html snapshot on an existing item is not a stored PDF."""
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "SNAP1",
+        "created": False,
+        "existing_key": "SNAP1",
+        "matched_by": "doi",
+    }
+    writer.read_item.return_value = {
+        "key": "SNAP1",
+        "children": [
+            {
+                "key": "SNAPATT",
+                "itemType": "attachment",
+                "linkMode": "imported_url",
+                "contentType": "text/html",
+                "filename": "index.html",
+                "title": "Snapshot",
+            }
+        ],
+    }
+    writer.add_stored_attachment_from_url.return_value = {
+        "attachment_key": "NEWPDF",
+        "fulltext": {"status": "indexed", "chars": 42},
+    }
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://repo.example/paper.pdf",
+        pdf_source="openalex",
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(identifier="10.1002/poi3.417")
+
+    assert out["created"] is False
+    assert out["status"] == "ok"
+    assert out["pdf_attachment"] == "stored"
+    assert out["fulltext"]["status"] == "indexed"
+    writer.add_stored_attachment_from_url.assert_called_once_with(
+        "SNAP1", "https://repo.example/paper.pdf", "Full Text PDF", index_fulltext=True
+    )
+
+
+@pytest.mark.parametrize("link_mode", ["imported_file", "imported_url"])
+async def test_resolve_and_create_existing_item_with_stored_pdf_skips_cleanly(
+    link_mode,
+):
+    """Existing items that already have an imported_file/imported_url PDF skip cleanly."""
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "EXIST1",
+        "created": False,
+        "existing_key": "EXIST1",
+        "matched_by": "doi",
+    }
+    writer.read_item.return_value = {
+        "key": "EXIST1",
+        "children": [
+            {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "linkMode": link_mode,
+                "contentType": "application/pdf",
+                "filename": "paper.pdf",
+                "title": "Full Text PDF",
+            }
+        ],
+    }
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://repo.example/paper.pdf",
+        pdf_source="openalex",
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(identifier="10.1002/poi3.417")
+
+    assert out["created"] is False
+    assert out["status"] == "ok"
+    assert out["pdf_attachment"] == "skipped_existing_item"
+    assert out["fulltext"] is None
+    writer.add_stored_attachment_from_url.assert_not_called()
+    writer.add_attachment_from_url.assert_not_called()
+
+
+async def test_resolve_and_create_existing_item_pdf_failure_links_and_reports_partial():
+    """Existing item lacking stored PDF reports partial + linked_url when OA URLs fail."""
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "OLDFAIL",
+        "created": False,
+        "existing_key": "OLDFAIL",
+        "matched_by": "doi",
+    }
+    writer.read_item.return_value = {"key": "OLDFAIL", "children": []}
+    writer.add_stored_attachment_from_url.side_effect = RuntimeError(
+        "Failed to download PDF: HTTP 403 (cf-mitigated: challenge)"
+    )
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://publisher.example/403.pdf",
+        pdf_source="unpaywall",
+        pdf_locations=[
+            {"url": "https://publisher.example/403.pdf", "source": "unpaywall"},
+            {"url": "https://eprints.example/404.pdf", "source": "openalex"},
+        ],
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(identifier="10.1002/poi3.417")
+
+    assert out["created"] is False
+    assert out["status"] == "partial"
+    assert out["pdf_attachment"] == "linked"
+    assert "403" in (out["pdf_attachment_error"] or "")
+    assert len(out["pdf_attempts"]) == 2
+    assert all(a["status"] == "failed" for a in out["pdf_attempts"])
+    warning = "\n".join(out["notes"])
+    assert "not be full-text indexed" in warning
+    assert "upload_attachment" in warning
+    writer.add_attachment_from_url.assert_called_once_with(
+        "OLDFAIL", "https://publisher.example/403.pdf", "PDF"
+    )
+
+
+async def test_resolve_and_create_existing_item_pdf_failure_does_not_duplicate_existing_link():
+    """When existing item already has the fallback linked_url, report partial without duplicating link."""
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "OLDLINKED",
+        "created": False,
+        "existing_key": "OLDLINKED",
+        "matched_by": "doi",
+    }
+    writer.read_item.return_value = {
+        "key": "OLDLINKED",
+        "children": [
+            {
+                "key": "L1",
+                "itemType": "attachment",
+                "linkMode": "linked_url",
+                "url": "https://publisher.example/403.pdf",
+                "title": "PDF",
+            }
+        ],
+    }
+    writer.add_stored_attachment_from_url.side_effect = RuntimeError("HTTP 403")
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://publisher.example/403.pdf",
+        pdf_source="unpaywall",
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(identifier="10.1002/poi3.417")
+
+    assert out["status"] == "partial"
+    assert out["pdf_attachment"] == "linked"
+    writer.add_attachment_from_url.assert_not_called()
+
+
+async def test_resolve_and_create_existing_item_store_pdf_false_still_skips():
+    """With store_pdf=False, existing item is left untouched as skipped_existing_item."""
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "OLDSKIP",
+        "created": False,
+        "existing_key": "OLDSKIP",
+        "matched_by": "doi",
+    }
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://repo.example/paper.pdf",
+        pdf_source="openalex",
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(
+            identifier="10.1002/poi3.417", store_pdf=False
+        )
+
+    assert out["created"] is False
+    assert out["status"] == "ok"
+    assert out["pdf_attachment"] == "skipped_existing_item"
+    writer.add_stored_attachment_from_url.assert_not_called()
+    writer.add_attachment_from_url.assert_not_called()
+
+
+async def test_resolve_and_create_existing_item_pdf_and_link_failure_reports_partial():
+    """When both OA download and linked_url fallback fail on an existing item, report partial."""
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "OLDBOTHFAIL",
+        "created": False,
+        "existing_key": "OLDBOTHFAIL",
+        "matched_by": "doi",
+    }
+    writer.read_item.return_value = {"key": "OLDBOTHFAIL", "children": []}
+    writer.add_stored_attachment_from_url.side_effect = RuntimeError("HTTP 403")
+    writer.add_attachment_from_url.side_effect = RuntimeError("link write failed")
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://publisher.example/403.pdf",
+        pdf_source="unpaywall",
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(identifier="10.1002/poi3.417")
+
+    assert out["created"] is False
+    assert out["status"] == "partial"
+    assert out["pdf_attachment"] == "none"
+    assert "403" in (out["pdf_attachment_error"] or "")
+    assert "not be full-text indexed" in "\n".join(out["notes"])
+
+
+async def test_resolve_and_create_existing_item_read_error_halts_without_writing():
+    """If inspecting existing item attachments fails, resolve_and_create halts without uploading."""
+    writer = MagicMock()
+    writer.create_item.return_value = {
+        "item_key": "OLDERR",
+        "created": False,
+        "existing_key": "OLDERR",
+        "matched_by": "doi",
+    }
+    writer.read_item.side_effect = ZoteroWriteError("Zotero timeout")
+    ref = Reference(
+        "journalArticle",
+        {"title": "T", "creators": []},
+        pdf_url="https://repo.example/paper.pdf",
+        pdf_source="openalex",
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        with pytest.raises(ToolError, match="inspect existing item OLDERR"):
+            await zm.resolve_and_create.fn(identifier="10.1002/poi3.417")
+
+    writer.add_stored_attachment_from_url.assert_not_called()
+    writer.add_attachment_from_url.assert_not_called()
 
 
 @pytest.mark.slow
