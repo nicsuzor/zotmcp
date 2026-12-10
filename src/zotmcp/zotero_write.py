@@ -305,6 +305,48 @@ class ZoteroWriter:
                 break
         return {"count": len(out), "truncated": truncated, "items": out}
 
+    def list_collections(self) -> dict:
+        """List all collections in the Zotero library straight from the API.
+
+        Returns:
+            {"count": int, "collections": [{"key", "name", "parent_collection"}, ...]}
+        """
+        collections: list[dict] = []
+        seen: set[str] = set()
+        start = 0
+        while True:
+            page = (
+                self._lookup(
+                    self._zot.collections,
+                    limit=FIND_PAGE,
+                    start=start,
+                )
+                or []
+            )
+            for col in page:
+                data = col.get("data", {}) if isinstance(col, dict) else {}
+                key = col.get("key") or data.get("key")
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                raw_parent = data.get("parentCollection")
+                parent = (
+                    raw_parent.strip()
+                    if isinstance(raw_parent, str) and raw_parent.strip()
+                    else None
+                )
+                collections.append(
+                    {
+                        "key": key,
+                        "name": data.get("name", ""),
+                        "parent_collection": parent,
+                    }
+                )
+            start += len(page)
+            if len(page) < FIND_PAGE:
+                break
+        return {"count": len(collections), "collections": collections}
+
     def match_reference(self, metadata: dict) -> tuple[MatchDecision, list[dict]]:
         """Run the fail-safe matcher (see ``zotmcp.matching``) against live candidates."""
         candidates = self.find_candidates(metadata)
@@ -564,20 +606,62 @@ class ZoteroWriter:
         return {"read_back": True, "item": summary, "read_back_mismatches": mismatches}
 
     def update_item(
-        self, item_key: str, patch: dict, version: Optional[int] = None
+        self,
+        item_key: str,
+        patch: Optional[dict] = None,
+        version: Optional[int] = None,
+        *,
+        add_tags: Optional[list[str]] = None,
+        tags: Optional[list[str]] = None,
+        add_collections: Optional[list[str]] = None,
+        collections: Optional[list[str]] = None,
     ) -> dict:
-        """Patch an item.
+        """Non-destructively patch an item without deleting or merging it.
+
+        Existing ``tags`` and ``collections`` are preserved untouched unless
+        explicitly updated via ``add_tags``/``tags`` or
+        ``add_collections``/``collections`` (or included in ``patch``).
 
         Args:
             item_key: Zotero item key.
-            patch: Fields to update (merged into existing item data).
+            patch: Fields to merge into existing item data.
             version: Optional optimistic lock — if provided and doesn't match
                      current server version, returns a version_conflict error.
+            add_tags: Tags to append to existing tags (deduplicated).
+            tags: Explicit replacement list of tag names (mutually exclusive with
+                ``add_tags``).
+            add_collections: Collection keys to append to existing collections
+                (deduplicated).
+            collections: Explicit replacement list of collection keys (mutually
+                exclusive with ``add_collections``).
 
         Returns:
-            {"ok": True, "new_version": int} on success.
-            {"ok": False, "error": "version_conflict", "new_version": int} on conflict.
+            {"ok": True, "item_key": str, "new_version": int, ...} on success.
+            {"ok": False, "item_key": str, "error": "version_conflict",
+             "new_version": int} on conflict.
         """
+        patch_data = dict(patch or {})
+        protected = {"deleted", "key", "version"}
+        forbidden = sorted(protected & set(patch_data))
+        if forbidden:
+            raise ZoteroWriteError(
+                f"Refusing to modify protected/destructive fields: {', '.join(forbidden)}"
+            )
+        if tags is not None and add_tags is not None:
+            raise ZoteroWriteError("Pass either tags or add_tags, not both")
+        if collections is not None and add_collections is not None:
+            raise ZoteroWriteError(
+                "Pass either collections or add_collections, not both"
+            )
+        if (
+            not patch_data
+            and add_tags is None
+            and tags is None
+            and add_collections is None
+            and collections is None
+        ):
+            raise ZoteroWriteError("No updates provided for update_item")
+
         items = self._retry_on_rate_limit(self._zot.items, itemKey=item_key)
         if not items:
             raise ZoteroWriteError(f"Item {item_key} not found")
@@ -587,13 +671,46 @@ class ZoteroWriter:
         if version is not None and current_version != version:
             return {
                 "ok": False,
+                "item_key": item_key,
                 "error": "version_conflict",
                 "new_version": current_version,
             }
 
-        # Apply patch to item data
+        # Apply patch to item data while preserving existing tags/collections unless updated
         updated_data = dict(item["data"])
-        updated_data.update(patch)
+        updated_data.update(patch_data)
+
+        if add_tags is not None:
+            merged_tags = list(item["data"].get("tags", []))
+            seen_tags = {
+                t.get("tag")
+                for t in merged_tags
+                if isinstance(t, dict) and t.get("tag")
+            }
+            for tag in add_tags:
+                clean = tag.strip() if isinstance(tag, str) else ""
+                if clean and clean not in seen_tags:
+                    merged_tags.append({"tag": clean})
+                    seen_tags.add(clean)
+            updated_data["tags"] = merged_tags
+        elif tags is not None:
+            updated_data["tags"] = [
+                {"tag": t.strip()} for t in tags if isinstance(t, str) and t.strip()
+            ]
+
+        if add_collections is not None:
+            merged_cols = list(item["data"].get("collections", []))
+            seen_cols = set(merged_cols)
+            for col in add_collections:
+                clean = col.strip() if isinstance(col, str) else ""
+                if clean and clean not in seen_cols:
+                    merged_cols.append(clean)
+                    seen_cols.add(clean)
+            updated_data["collections"] = merged_cols
+        elif collections is not None:
+            updated_data["collections"] = [
+                c.strip() for c in collections if isinstance(c, str) and c.strip()
+            ]
 
         # Build the payload pyzotero's update_item expects:
         # a dict with top-level "key" and "version" plus the data fields
@@ -604,7 +721,14 @@ class ZoteroWriter:
             # Fetch the new version
             new_items = self._retry_on_rate_limit(self._zot.items, itemKey=item_key)
             new_version = new_items[0]["version"] if new_items else current_version + 1
-            return {"ok": True, "new_version": new_version}
+            out: dict = {
+                "ok": True,
+                "item_key": item_key,
+                "new_version": new_version,
+            }
+            if new_items:
+                out["item"] = self._summarise(new_items[0])
+            return out
         except Exception as e:
             if "412" in str(e) or "Precondition Failed" in str(e):
                 # Match the other conflict path's contract: return an int version.
@@ -620,6 +744,7 @@ class ZoteroWriter:
                     pass
                 return {
                     "ok": False,
+                    "item_key": item_key,
                     "error": "version_conflict",
                     "new_version": latest_version,
                 }

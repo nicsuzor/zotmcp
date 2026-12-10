@@ -37,10 +37,12 @@ READ_ONLY_TOOLS = {
     "get_item_live",
     "get_fulltext_live",
     "find_items_live",
+    "list_collections_live",
 }
 
 WRITE_TOOLS = {
     "create_item",
+    "update_item",
     "add_tags",
     "add_note",
     "link_attachment",

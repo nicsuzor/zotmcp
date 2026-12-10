@@ -287,6 +287,35 @@ class FindItemsLiveOutput(BaseModel):
     items: list[dict]
 
 
+class CollectionSummary(BaseModel):
+    """Summary of a Zotero library collection."""
+
+    key: str
+    name: str
+    parent_collection: Optional[str] = None
+
+
+class ListCollectionsLiveOutput(BaseModel):
+    """Output of the ``list_collections_live`` tool."""
+
+    model_config = ConfigDict(extra="allow")
+
+    count: int
+    collections: list[CollectionSummary]
+
+
+class UpdateItemOutput(BaseModel):
+    """Output of the ``update_item`` tool."""
+
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool
+    item_key: str
+    new_version: int
+    error: Optional[str] = None
+    item: Optional[dict] = None
+
+
 class AddTagsOutput(BaseModel):
     """Output of the ``add_tags`` tool."""
 

@@ -82,11 +82,13 @@ from zotmcp.models import (  # noqa: E402
     ImportAttachmentOutput,
     ItemOutput,
     LinkAttachmentOutput,
+    ListCollectionsLiveOutput,
     OpenAlexPaperDetails,
     OpenAlexPaperSummary,
     ResolveAndCreateOutput,
     SearchOutput,
     SimilarItemsOutput,
+    UpdateItemOutput,
     UploadAttachmentOutput,
     VersionInfoOutput,
 )
@@ -1190,6 +1192,116 @@ async def create_item(
         raise ToolError(str(e)) from e
 
 
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+async def update_item(
+    item_key: str,
+    title: Optional[str] = None,
+    creators: Optional[list[dict]] = None,
+    year: Optional[str] = None,
+    doi: Optional[str] = None,
+    url: Optional[str] = None,
+    abstract: Optional[str] = None,
+    publication_title: Optional[str] = None,
+    extra: Optional[str] = None,
+    citation_key: Optional[str] = None,
+    volume: Optional[str] = None,
+    issue: Optional[str] = None,
+    pages: Optional[str] = None,
+    publisher: Optional[str] = None,
+    isbn: Optional[str] = None,
+    edition: Optional[str] = None,
+    place: Optional[str] = None,
+    fields: Optional[dict] = None,
+    add_tags: Optional[list[str]] = None,
+    tags: Optional[list[str]] = None,
+    add_collections: Optional[list[str]] = None,
+    collections: Optional[list[str]] = None,
+    version: Optional[int] = None,
+) -> UpdateItemOutput:
+    """Update fields, tags, or collections on an existing Zotero item non-destructively.
+
+    Existing ``tags`` and ``collections`` are preserved untouched unless
+    explicitly updated via ``add_tags`` / ``tags`` or ``add_collections`` /
+    ``collections``. Never deletes or merges items.
+
+    Args:
+        item_key: Zotero item key to update.
+        title: New item title.
+        creators: Replacement creator dicts ([{"firstName", "lastName", "creatorType"}]).
+        year: Publication year or date string (sets Zotero ``date``).
+        doi: DOI (sets Zotero ``DOI``).
+        url: Resource URL.
+        abstract: Abstract text (sets Zotero ``abstractNote``).
+        publication_title: Journal or book title (sets ``publicationTitle``).
+        extra: Extra field content.
+        citation_key: Native BetterBibTeX ``citationKey``.
+        volume, issue, pages, publisher, isbn, edition, place: Structured fields.
+        fields: Additional Zotero item fields by Zotero field name (must not
+            include ``tags``, ``collections``, ``deleted``, ``key``, or ``version``).
+        add_tags: Tags to append without removing existing tags.
+        tags: Explicit replacement list of tag names (mutually exclusive with
+            ``add_tags``).
+        add_collections: Collection keys to append without removing existing ones.
+        collections: Explicit replacement list of collection keys (mutually
+            exclusive with ``add_collections``).
+        version: Optional optimistic lock; returns ``error: "version_conflict"``
+            with the current ``new_version`` if the server version differs.
+
+    Returns:
+        {"ok": bool, "item_key": str, "new_version": int, "error"?: str, "item"?: dict}
+
+    Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
+    """
+    if fields and ("tags" in fields or "collections" in fields):
+        raise ToolError(
+            "Pass tags/collections via add_tags/tags or add_collections/collections, not fields"
+        )
+
+    patch: dict = dict(fields or {})
+    named_fields = {
+        "title": title,
+        "creators": creators,
+        "date": year,
+        "DOI": doi,
+        "url": url,
+        "abstractNote": abstract,
+        "publicationTitle": publication_title,
+        "extra": extra,
+        "citationKey": citation_key,
+        "volume": volume,
+        "issue": issue,
+        "pages": pages,
+        "publisher": publisher,
+        "ISBN": isbn,
+        "edition": edition,
+        "place": place,
+    }
+    for k, v in named_fields.items():
+        if v is not None:
+            patch[k] = v
+
+    try:
+        writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+
+    try:
+        return await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: writer.update_item(
+                item_key=item_key,
+                patch=patch,
+                version=version,
+                add_tags=add_tags,
+                tags=tags,
+                add_collections=add_collections,
+                collections=collections,
+            ),
+        )
+    except Exception as e:
+        raise ToolError(f"{e} (item_key={item_key})") from e
+
+
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_item_live(item_key: str, full: bool = False) -> GetItemLiveOutput:
     """Read an item and its child attachments straight from the Zotero API.
@@ -1298,6 +1410,31 @@ async def find_items_live(
         )
     except Exception as e:
         raise ToolError(str(e)) from e
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def list_collections_live() -> ListCollectionsLiveOutput:
+    """List all collections in the Zotero library straight from the Zotero API.
+
+    Returns each collection's key, name, and ``parent_collection`` (None for
+    top-level collections). Use this to discover collection keys for
+    ``create_item``, ``resolve_and_create``, or ``update_item``.
+
+    Returns:
+        {"count": int, "collections": [{"key", "name", "parent_collection"}]}
+
+    Requires ZOTERO_API_KEY and ZOTERO_LIBRARY_ID env vars.
+    """
+    try:
+        writer = await asyncio.get_event_loop().run_in_executor(None, _get_writer)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+    try:
+        return await asyncio.get_event_loop().run_in_executor(
+            None, writer.list_collections
+        )
+    except Exception as e:
+        raise ToolError(f"Failed to list collections: {e}") from e
 
 
 @mcp.tool(annotations=WRITE_IDEMPOTENT_ANNOTATIONS)
