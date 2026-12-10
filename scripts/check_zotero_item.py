@@ -34,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from buttermilk import init_async
 
+from zotmcp.conf import get_conf_dir
+
 
 async def get_zotero_client_from_buttermilk() -> tuple[zotero.Zotero, str]:
     """Initialize Zotero client using buttermilk infrastructure.
@@ -51,9 +53,9 @@ async def get_zotero_client_from_buttermilk() -> tuple[zotero.Zotero, str]:
         ValueError: If ZOTERO_LIBRARY_ID not set or ZOTERO_API_KEY not available
     """
     # Initialize buttermilk with zotero config
-    conf_dir = str(Path(__file__).parent.parent / "conf")
+    conf_dir = get_conf_dir()
     bm = await init_async(
-        config_dir=conf_dir, config_name="zotero", overrides=["db=dev"]
+        config_dir=conf_dir, config_name="zotero", overrides=["+db=dev"]
     )
 
     # Get library_id from environment (same pattern as vectorize.yaml)

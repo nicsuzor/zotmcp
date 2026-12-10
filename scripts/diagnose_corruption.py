@@ -25,6 +25,8 @@ from buttermilk import init_async
 from buttermilk.tools import ChromaDBSearchTool
 from buttermilk.utils.text_quality import detect_text_corruption, is_document_corrupt
 
+from zotmcp.conf import get_conf_dir
+
 # Pattern to detect PDF encoding artifacts like (cid:XX)
 CID_PATTERN = re.compile(r"\(cid:\d+\)")
 
@@ -309,9 +311,9 @@ async def diagnose_collection(
     click.echo("=" * 80)
 
     # Initialize buttermilk with zotero config
-    conf_dir = str(Path(__file__).parent.parent / "conf")
+    conf_dir = get_conf_dir()
     bm = await init_async(
-        config_dir=conf_dir, config_name="zotero", overrides=["db=dev"]
+        config_dir=conf_dir, config_name="zotero", overrides=["+db=dev"]
     )
 
     try:

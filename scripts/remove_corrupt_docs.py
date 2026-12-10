@@ -26,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from buttermilk import init_async, logger
 from buttermilk.tools import ChromaDBSearchTool
 
+from zotmcp.conf import get_conf_dir
+
 
 def read_document_ids(input_file: str) -> List[str]:
     """Read document IDs from input file (one ID per line).
@@ -105,9 +107,9 @@ async def remove_documents(document_ids: List[str], dry_run: bool = True) -> dic
         dict: Statistics about the removal operation
     """
     # Initialize buttermilk with zotero config
-    conf_dir = str(Path(__file__).parent.parent / "conf")
+    conf_dir = get_conf_dir()
     bm = await init_async(
-        config_dir=conf_dir, config_name="zotero", overrides=["db=dev"]
+        config_dir=conf_dir, config_name="zotero", overrides=["+db=dev"]
     )
 
     try:

@@ -38,7 +38,7 @@ is now `run_vectorization.py` (Hydra config in `src/zotmcp/conf/vectorize.yaml`)
 2. **Downloads** PDFs that are new or changed (skips existing)
 3. **Extracts** text from PDFs (cached to avoid re-processing)
 4. **Generates** citations using Gemini Flash
-5. **Chunks** text into ~1000 token segments
+5. **Chunks** text using `SemanticSplitter` into ~400-token segments (`chunk_overlap: 0`)
 6. **Creates** embeddings using gemini-embedding-001
 7. **Uploads** to ChromaDB (local + syncs to GCS)
 
@@ -108,11 +108,12 @@ docker pull us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:latest
 
 ### Advanced options:
 
-Edit `conf/vectorize.yaml` to customize:
+Edit `src/zotmcp/conf/vectorize.yaml` to customize:
 
 - `max_records`: Limit number of items to process
 - `concurrency`: Parallel processing (default: 5)
-- `chunk_size`: Text chunk size (default: 1000)
+- `chunk_size`: Text chunk size in tokens for `SemanticSplitter` (default: 400)
+- `chunk_overlap`: Chunk overlap in tokens for `SemanticSplitter` (default: 0)
 - `embedding_batch_size`: Batch size for embeddings (default: 100)
 
 ## package_for_distribution.sh

@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from buttermilk import init_async
 from buttermilk.tools import ChromaDBSearchTool
 
+from zotmcp.conf import get_conf_dir
+
 
 async def inspect_metadata(query: str):
     """Search and inspect the actual metadata structure.
@@ -22,7 +24,7 @@ async def inspect_metadata(query: str):
         query: Search query
     """
     # Initialize buttermilk with vectorize config
-    conf_dir = str(Path(__file__).parent.parent / "conf")
+    conf_dir = get_conf_dir()
     bm = await init_async(config_dir=conf_dir, config_name="vectorize")
 
     # Get storage config

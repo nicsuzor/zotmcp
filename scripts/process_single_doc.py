@@ -34,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from buttermilk import init_async, logger
 
+from zotmcp.conf import get_conf_dir
+
 
 async def process_single_document(document_id: str) -> dict:
     """Process a single document through the vectorization pipeline.
@@ -50,7 +52,7 @@ async def process_single_document(document_id: str) -> dict:
         - quality_metrics: dict (if quality check performed)
     """
     # Initialize Hydra config
-    conf_dir = str(Path(__file__).parent.parent / "conf")
+    conf_dir = get_conf_dir()
 
     # Initialize Hydra with absolute config path
     with initialize_config_dir(version_base="1.3", config_dir=conf_dir):

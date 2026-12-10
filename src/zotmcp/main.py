@@ -1855,6 +1855,21 @@ Your response should be structured as a ResearchResult with:
 """
 
 
+def resolve_transport() -> str:
+    """Resolve the MCP transport from MCP_TRANSPORT (preferred) or MODE fallback."""
+    mcp_transport = os.getenv("MCP_TRANSPORT", "").strip().lower()
+    if mcp_transport:
+        if mcp_transport in ("http", "streamable-http"):
+            return "streamable-http"
+        return mcp_transport
+
+    mode = os.getenv("MODE", "").strip().lower()
+    if mode in ("http", "streamable-http"):
+        return "streamable-http"
+
+    return "stdio"
+
+
 @hydra.main(version_base="1.3", config_path="conf", config_name="mcp")
 def main(cfg: DictConfig) -> None:
     """Entry point - loads config and runs async pipeline."""
@@ -1863,8 +1878,8 @@ def main(cfg: DictConfig) -> None:
 
     configure_tracing()
 
-    # Default to stdio for MCP; allow opting into HTTP via env for local debugging
-    transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
+    # Default to stdio for MCP; honor MCP_TRANSPORT or fall back to MODE
+    transport = resolve_transport()
     logger.info(f"🔌 Starting FastMCP with transport: {transport}")
     if transport == "stdio":
         mcp.run()

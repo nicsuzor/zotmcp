@@ -26,15 +26,28 @@ else
 fi
 
 # Parse hydra overrides from environment variable
-HYDRA_ARGS=""
+HYDRA_ARGS=()
 if [ -n "${HYDRA_OVERRIDES:-}" ]; then
-  HYDRA_ARGS="$HYDRA_OVERRIDES"
+  read -r -a HYDRA_ARGS <<< "$HYDRA_OVERRIDES"
 fi
 
-if [ "${MODE:-stdio}" = "http" ]; then
-  echo "Starting MCP server in HTTP mode on port 8024..." >&2
-  exec python src/zotmcp/main.py $HYDRA_ARGS
+MODE_LOWER=$(printf '%s' "${MODE:-}" | tr '[:upper:]' '[:lower:]')
+TRANSPORT_LOWER=$(printf '%s' "${MCP_TRANSPORT:-}" | tr '[:upper:]' '[:lower:]')
+
+if [ -z "$TRANSPORT_LOWER" ]; then
+  case "$MODE_LOWER" in
+    http|streamable-http) TRANSPORT_LOWER="http" ;;
+    *) TRANSPORT_LOWER="stdio" ;;
+  esac
+fi
+
+if [ "$TRANSPORT_LOWER" = "http" ] || [ "$TRANSPORT_LOWER" = "streamable-http" ]; then
+  export MODE="${MODE:-http}"
+  export MCP_TRANSPORT="${MCP_TRANSPORT:-$TRANSPORT_LOWER}"
+  echo "Starting MCP server in HTTP mode on port ${MCP_HTTP_PORT:-8024}..." >&2
+  exec python src/zotmcp/main.py "${HYDRA_ARGS[@]}"
 else
+  export MCP_TRANSPORT="${MCP_TRANSPORT:-stdio}"
   echo "Starting MCP server in stdio mode for MCP clients..." >&2
-  exec fastmcp run src/zotmcp/main.py $HYDRA_ARGS
+  exec fastmcp run src/zotmcp/main.py "${HYDRA_ARGS[@]}"
 fi

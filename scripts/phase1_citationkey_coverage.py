@@ -22,12 +22,16 @@ from buttermilk import init_async  # noqa: E402
 from buttermilk.libs.zotero import extract_citation_key  # noqa: E402
 from pyzotero import zotero  # noqa: E402
 
+from zotmcp.conf import get_conf_dir  # noqa: E402
+
 SKIP_TYPES = {"attachment", "note", "annotation"}
 
 
 async def main() -> None:
-    conf_dir = str((Path(__file__).parent.parent / "src" / "zotmcp" / "conf").resolve())
-    bm = await init_async(config_dir=conf_dir, config_name="zotero", overrides=["+db=dev"])
+    conf_dir = get_conf_dir()
+    bm = await init_async(
+        config_dir=conf_dir, config_name="zotero", overrides=["+db=dev"]
+    )
 
     api_key = bm.credentials.get("ZOTERO_API_KEY")
     library_id = bm.credentials.get("ZOTERO_LIBRARY_ID")
@@ -36,19 +40,21 @@ async def main() -> None:
         sys.exit(2)
 
     print(f"library_id (from credentials): {library_id}")
-    print(f"library_type: group")
+    print("library_type: group")
     print(f"api_key resolvable: {bool(api_key)} (not printed)")
 
-    zot = zotero.Zotero(library_id=str(library_id), library_type="group", api_key=api_key)
+    zot = zotero.Zotero(
+        library_id=str(library_id), library_type="group", api_key=api_key
+    )
 
     # everything() paginates through all top-level items.
     print("Fetching all top-level items (paginated)...")
     items = zot.everything(zot.top(limit=100))
     print(f"Fetched {len(items)} top-level items")
 
-    bucket_native: list[tuple[str, str, str]] = []   # (key, citationKey, title)
+    bucket_native: list[tuple[str, str, str]] = []  # (key, citationKey, title)
     bucket_extra_only: list[tuple[str, str, str]] = []  # (key, extra_key, title)
-    bucket_neither: list[tuple[str, str, str]] = []   # (key, itemType, title)
+    bucket_neither: list[tuple[str, str, str]] = []  # (key, itemType, title)
     skipped = 0
 
     for it in items:
@@ -77,10 +83,19 @@ async def main() -> None:
     print(f"Total bibliographic items classified (N): {total}")
     print(f"Skipped (attachment/note/annotation):     {skipped}")
     print("-" * 70)
-    pct = lambda n: f"{100.0 * n / total:.1f}%" if total else "n/a"
-    print(f"(a) native citationKey non-empty: {len(bucket_native):5d}  ({pct(len(bucket_native))})")
-    print(f"(b) key only in extra:            {len(bucket_extra_only):5d}  ({pct(len(bucket_extra_only))})")
-    print(f"(c) neither (no key):             {len(bucket_neither):5d}  ({pct(len(bucket_neither))})")
+
+    def pct(n):
+        return f"{100.0 * n / total:.1f}%" if total else "n/a"
+
+    print(
+        f"(a) native citationKey non-empty: {len(bucket_native):5d}  ({pct(len(bucket_native))})"
+    )
+    print(
+        f"(b) key only in extra:            {len(bucket_extra_only):5d}  ({pct(len(bucket_extra_only))})"
+    )
+    print(
+        f"(c) neither (no key):             {len(bucket_neither):5d}  ({pct(len(bucket_neither))})"
+    )
     print("=" * 70)
 
     def show(label: str, rows: list[tuple[str, str, str]], n: int = 8) -> None:

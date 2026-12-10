@@ -21,8 +21,8 @@ docker volume inspect "${VOLUME_NAME}" >/dev/null 2>&1 || docker volume create "
 # Standard mounts for all runs:
 # - gcloud creds for both GCS rsync and Vertex AI query embedding
 # - named volume holding the ChromaDB across runs/rebuilds
-GCLOUD_MOUNT="-v ${HOME}/.config/gcloud:/root/.config/gcloud:ro"
-CHROMADB_MOUNT="-v ${VOLUME_NAME}:/chromadb"
+GCLOUD_MOUNT=(-v "${HOME}/.config/gcloud:/root/.config/gcloud:ro")
+CHROMADB_MOUNT=(-v "${VOLUME_NAME}:/chromadb")
 
 # Forward optional overrides
 EXTRA_ENV=()
@@ -33,10 +33,11 @@ case "$MODE" in
     http)
         echo "🚀 Running ZotMCP in HTTP mode (volume: ${VOLUME_NAME})..."
         docker run --rm -it \
-            ${GCLOUD_MOUNT} \
-            ${CHROMADB_MOUNT} \
+            "${GCLOUD_MOUNT[@]}" \
+            "${CHROMADB_MOUNT[@]}" \
             "${EXTRA_ENV[@]}" \
             -e MODE=http \
+            -e MCP_TRANSPORT=http \
             -p 8024:8024 \
             "${IMAGE_NAME}"
         ;;
@@ -44,8 +45,8 @@ case "$MODE" in
     stdio|*)
         echo "🚀 Running ZotMCP in stdio mode (volume: ${VOLUME_NAME})..."
         docker run --rm -i \
-            ${GCLOUD_MOUNT} \
-            ${CHROMADB_MOUNT} \
+            "${GCLOUD_MOUNT[@]}" \
+            "${CHROMADB_MOUNT[@]}" \
             "${EXTRA_ENV[@]}" \
             "${IMAGE_NAME}"
         ;;

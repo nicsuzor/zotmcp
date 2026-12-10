@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from buttermilk import init_async
 from buttermilk.libs.zotero import ZoteroSource
 
+from zotmcp.conf import get_conf_dir
+
 
 def pretty_print_json(data: dict, indent: int = 0) -> None:
     """Pretty print a dictionary with proper indentation."""
@@ -47,7 +49,7 @@ async def lookup_item(item_key: str, show_content: bool = False):
         show_content: Whether to show content preview from ChromaDB
     """
     # Initialize buttermilk with vectorize config (which has the pipeline source config)
-    conf_dir = str(Path(__file__).parent.parent / "conf")
+    conf_dir = get_conf_dir()
     bm = await init_async(config_dir=conf_dir, config_name="vectorize")
 
     # Get library_id from the pipeline source config
