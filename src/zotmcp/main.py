@@ -1125,7 +1125,7 @@ async def create_item(
         publication_title: Journal or book title.
         extra: Extra field content (e.g. "arXiv:2605.29800").
         collection_key: Zotero collection key to add the item to.
-        incoming_tag: Tag to mark this as agent-ingested (e.g. "incoming/tja-2026-06").
+        incoming_tag: Optional tag to mark this as agent-ingested (e.g. "ingested").
         dedupe: If True (default), run the fail-safe matcher before creating.
         volume, issue, pages, publisher, isbn, edition, place: structured fields.
         fields: any other Zotero field by its Zotero name (e.g. {"ISSN": "..."}). A
@@ -1470,7 +1470,7 @@ async def upload_attachment(
 @mcp.tool(annotations=WRITE_ANNOTATIONS)
 async def resolve_and_create(
     identifier: str,
-    incoming_tag: str = "incoming/tja-2026-06",
+    incoming_tag: str = "ingested",
     collection_key: Optional[str] = None,
     store_pdf: bool = True,
     expect_title: Optional[str] = None,
@@ -1531,7 +1531,7 @@ async def resolve_and_create(
 
     Args:
         identifier: DOI, arXiv id, ISBN, URL, or citation text.
-        incoming_tag: Tag for the created item (for reversible batch deletion).
+        incoming_tag: Tag for the created item (default: "ingested", for reversible batch deletion).
         collection_key: Optional Zotero collection key.
         store_pdf: If True (default), upload PDF bytes as a stored attachment.
         expect_title, expect_author: for an ISBN, the title / first-author surname the

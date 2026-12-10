@@ -4,6 +4,7 @@ Crossref field mapping, tool description, and full-record get_item_live read-bac
 
 from __future__ import annotations
 
+import inspect
 import os
 from unittest.mock import MagicMock, patch
 
@@ -382,6 +383,130 @@ def test_resolve_and_create_description_states_date_rule_and_verified_scope():
     assert "published-print" in doc
     assert "Original Date" in doc
     assert "verified" in doc and "metadata" in doc.lower()
+
+
+def test_tool_descriptions_use_ingested_default_without_project_tag():
+    """Tool descriptions use generic 'ingested' wording rather than a project-specific batch tag."""
+    resolve_doc = zm.resolve_and_create.fn.__doc__ or ""
+    create_doc = zm.create_item.fn.__doc__ or ""
+    assert "ingested" in resolve_doc
+    assert "ingested" in create_doc
+    assert "incoming/" not in resolve_doc
+    assert "incoming/" not in create_doc
+
+
+async def test_resolve_and_create_defaults_incoming_tag_to_ingested():
+    """resolve_and_create defaults incoming_tag to 'ingested' and writes it onto the created item."""
+    sig = inspect.signature(zm.resolve_and_create.fn)
+    assert sig.parameters["incoming_tag"].default == "ingested"
+
+    writer, z = _make_writer_mock()
+    z.items.return_value = []
+    z.item_template.return_value = {
+        "itemType": "journalArticle",
+        "title": "",
+        "creators": [],
+        "date": "",
+        "DOI": "",
+        "url": "",
+        "extra": "",
+        "tags": [],
+        "citationKey": "",
+    }
+    z.create_items.return_value = {"success": {"0": "ITEM1"}}
+    z.item.return_value = {
+        "key": "ITEM1",
+        "version": 1,
+        "data": {
+            "key": "ITEM1",
+            "version": 1,
+            "title": "Test Article",
+            "tags": [{"tag": "ingested"}],
+        },
+    }
+
+    ref = Reference(
+        "journalArticle",
+        {
+            "title": "Test Article",
+            "creators": [
+                {"firstName": "Jane", "lastName": "Doe", "creatorType": "author"}
+            ],
+            "date": "2025",
+        },
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(
+            identifier="10.1002/poi3.417",
+            store_pdf=False,
+        )
+
+    assert out["created"] is True
+    sent_payload = z.create_items.call_args[0][0][0]
+    assert {"tag": "ingested"} in sent_payload["tags"]
+
+
+async def test_resolve_and_create_honors_explicit_incoming_tag_override():
+    """resolve_and_create passes an explicit incoming_tag override through to the created item."""
+    writer, z = _make_writer_mock()
+    z.items.return_value = []
+    z.item_template.return_value = {
+        "itemType": "journalArticle",
+        "title": "",
+        "creators": [],
+        "date": "",
+        "DOI": "",
+        "url": "",
+        "extra": "",
+        "tags": [],
+        "citationKey": "",
+    }
+    z.create_items.return_value = {"success": {"0": "ITEM2"}}
+    z.item.return_value = {
+        "key": "ITEM2",
+        "version": 1,
+        "data": {
+            "key": "ITEM2",
+            "version": 1,
+            "title": "Test Article",
+            "tags": [{"tag": "custom-batch"}],
+        },
+    }
+
+    ref = Reference(
+        "journalArticle",
+        {
+            "title": "Test Article",
+            "creators": [
+                {"firstName": "Jane", "lastName": "Doe", "creatorType": "author"}
+            ],
+            "date": "2025",
+        },
+    )
+
+    async def fake(identifier, **kw):
+        return ref
+
+    with (
+        patch("zotmcp.reference_resolver.resolve_reference", fake),
+        patch.object(zm, "_get_writer", return_value=writer),
+    ):
+        out = await zm.resolve_and_create.fn(
+            identifier="10.1002/poi3.417",
+            incoming_tag="custom-batch",
+            store_pdf=False,
+        )
+
+    assert out["created"] is True
+    sent_payload = z.create_items.call_args[0][0][0]
+    assert sent_payload["tags"] == [{"tag": "custom-batch"}]
 
 
 def test_download_pdf_surfaces_403_challenge_and_non_pdf_content_type():
