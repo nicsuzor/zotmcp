@@ -17,10 +17,7 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-# Relative so the lock matches in both local dev (../buttermilk sibling
-# checkout) and the Docker build (buttermilk source copied to /app/buttermilk
-# alongside the /app/zotmcp WORKDIR — see deploy/Dockerfile).
-buttermilk = { path = "../buttermilk" }
+buttermilk = { git = "https://github.com/qut-dmrc/buttermilk.git", branch = "dev" }
 
 [dependency-groups]
 dev = [

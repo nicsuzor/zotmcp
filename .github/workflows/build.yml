@@ -48,13 +48,6 @@ jobs:
       # That removed the need for the previous "free disk space" hack and the
       # multi-GB download step in CI.
 
-      - name: Checkout buttermilk source (build context)
-        uses: actions/checkout@v4
-        with:
-          repository: qut-dmrc/buttermilk
-          path: .cache/buttermilk
-          fetch-depth: 1
-
       - name: Set Docker tag
         id: docker_tag
         run: |
@@ -75,10 +68,7 @@ jobs:
           # publishes a multi-arch base.
           platforms: linux/amd64
           file: ./deploy/Dockerfile
-          # Dockerfile expects a `buttermilk_src` named build context.
           # ChromaDB is mounted at runtime — no build context needed for it.
-          build-contexts: |
-            buttermilk_src=.cache/buttermilk
           tags: |
             us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:${{ steps.docker_tag.outputs.branch_tag }}
             us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:latest
