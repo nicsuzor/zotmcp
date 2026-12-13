@@ -27,9 +27,11 @@ cargo build --release --locked
 
 ### Run via Docker
 
+Pull the published container image from GitHub Container Registry and verify the binary version:
+
 ```bash
-docker build -f deploy/Dockerfile -t zotmcp:local .
-docker run --rm zotmcp:local --version
+docker pull ghcr.io/nicsuzor/zotmcp:latest
+docker run --rm ghcr.io/nicsuzor/zotmcp:latest --version
 ```
 
 Run the HTTP MCP server with a persistent data volume:
@@ -43,8 +45,10 @@ docker run --rm -p 8024:8024 \
   -e ZOTERO_LIBRARY_ID=... \
   -e ZOTERO_LIBRARY_TYPE=group \
   -e GEMINI_API_KEY=... \
-  zotmcp:local serve --transport http
+  ghcr.io/nicsuzor/zotmcp:latest serve --transport http
 ```
+
+To build the image locally from source instead, run `docker build -f deploy/Dockerfile -t zotmcp:local .`.
 
 ## CLI Commands & Flags
 
