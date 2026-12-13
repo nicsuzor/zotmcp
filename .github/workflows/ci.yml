@@ -1,71 +1,82 @@
-# Consumer-owned Python CI for zotmcp.
-# Satisfies the §9 mechanical-CI naming contract: posts test-status commit status.
-# See: nicsuzor/academicOps/specs/workflows/pr-pipeline.md §9
-
 name: CI
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  pytest:
-    name: Pytest
+  rust:
+    name: Rust fmt, clippy, and test
     runs-on: ubuntu-latest
     permissions:
       contents: read
       statuses: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.12"
+          components: rustfmt, clippy
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-        with:
-          enable-cache: true
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Post pending test-status
-        run: |
-          gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
-            -f state="pending" \
-            -f context="test-status" \
-            -f description="Running pytest..."
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.TARGET_SHA,
+              state: 'pending',
+              context: 'test-status',
+              description: 'Running cargo fmt, clippy, and test...'
+            });
 
-      - name: Install dependencies
-        run: uv sync --frozen --no-install-project
-        continue-on-error: false
+      - name: Check formatting
+        id: fmt
+        run: cargo fmt --all -- --check
 
-      - name: Run pytest
-        id: pytest
-        run: uv run pytest --tb=short -q
-        continue-on-error: true
+      - name: Run clippy
+        id: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        id: test
+        run: cargo test --workspace
 
       - name: Post test-status result
         if: always()
-        run: |
-          if [ "${{ steps.pytest.outcome }}" = "success" ]; then
-            STATE="success"
-            DESC="Tests passed (see log for skips)"
-          else
-            STATE="failure"
-            DESC="Tests failed"
-          fi
-          gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
-            -f state="$STATE" \
-            -f context="test-status" \
-            -f description="$DESC"
-          [ "$STATE" = "success" ]
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        with:
+          script: |
+            const ok =
+              '${{ steps.fmt.outcome }}' === 'success' &&
+              '${{ steps.clippy.outcome }}' === 'success' &&
+              '${{ steps.test.outcome }}' === 'success';
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.TARGET_SHA,
+              state: ok ? 'success' : 'failure',
+              context: 'test-status',
+              description: ok
+                ? 'cargo fmt, clippy, and tests passed'
+                : 'Rust CI checks failed'
+            });

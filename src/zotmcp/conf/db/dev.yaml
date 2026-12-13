@@ -1,6 +1,0 @@
-# @package _global_
-# Configuration for local development
-
-storage:
-  zotero_vectors:
-    persist_directory: ${oc.env:HOME}/.cache/buttermilk/chromadb/gs_prosocial-dev_data_zotero-prosocial-fulltext_files

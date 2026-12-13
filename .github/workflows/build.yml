@@ -1,4 +1,4 @@
-name: Build and Push ZotMCP Docker Image
+name: Build and Push ZotMCP Container Image
 
 on:
   push:
@@ -18,74 +18,73 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-push:
+  build:
+    name: Build, verify, and conditionally push image
     runs-on: ubuntu-latest
+    env:
+      LOCAL_IMAGE: zotmcp:${{ github.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Authenticate to Google Cloud
-        uses: "google-github-actions/auth@v2"
-        with:
-          workload_identity_provider: "${{ vars.GCP_WIF_PROVIDER }}"
-          service_account: "${{ vars.SERVICE_ACCOUNT_EMAIL }}"
-
-      - name: Set up gcloud SDK
-        uses: "google-github-actions/setup-gcloud@v2"
-        with:
-          version: ">= 363.0.0"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Register gcloud as Docker credential helper
-        run: gcloud auth configure-docker us-central1-docker.pkg.dev
-
-      # ChromaDB is no longer baked into the image — it is rsynced from GCS
-      # into a named volume by deploy/sync-chromadb.sh on container start.
-      # That removed the need for the previous "free disk space" hack and the
-      # multi-GB download step in CI.
-
-      - name: Set Docker tag
-        id: docker_tag
-        run: |
-          BRANCH_NAME=${GITHUB_REF#refs/heads/}
-          SAFE_BRANCH=$(echo $BRANCH_NAME | sed 's/\//-/g')
-          echo "branch_tag=$SAFE_BRANCH" >> $GITHUB_OUTPUT
-          echo "Building for branch: $BRANCH_NAME (tag: $SAFE_BRANCH)"
-
-      - name: Build and push Docker image
+      - name: Build Docker image
         uses: docker/build-push-action@v5
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          file: ./deploy/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
           provenance: false
           sbom: false
-          # arm64 is intentionally not built: the buttermilk:dev base image
-          # only ships a linux/amd64 manifest. Re-add arm64 once buttermilk
-          # publishes a multi-arch base.
-          platforms: linux/amd64
-          file: ./deploy/Dockerfile
-          # ChromaDB is mounted at runtime — no build context needed for it.
-          tags: |
-            us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:${{ steps.docker_tag.outputs.branch_tag }}
-            us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:latest
-            us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:${{ steps.docker_tag.outputs.branch_tag }}-${{ github.sha }}
+          tags: ${{ env.LOCAL_IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Image summary
-        if: github.event_name != 'pull_request'
+      - name: Assert image size (< 50 MB) and non-root user
         run: |
-          echo "✅ Docker image built and pushed!"
-          echo ""
-          echo "📦 Tags:"
-          echo "  - us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:${{ steps.docker_tag.outputs.branch_tag }}"
-          echo "  - us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:latest"
-          echo "  - us-central1-docker.pkg.dev/prosocial-443205/reg/zotmcp:${{ steps.docker_tag.outputs.branch_tag }}-${{ github.sha }}"
-          echo ""
-          echo "ℹ️  ChromaDB is no longer bundled — runtime hosts must mount a"
-          echo "    named volume at /chromadb. Sync from GCS happens automatically"
-          echo "    on container start (override with ZOTMCP_SKIP_SYNC=1)."
+          SIZE=$(docker image inspect "${{ env.LOCAL_IMAGE }}" --format '{{.Size}}')
+          echo "Image Size: ${SIZE} bytes"
+          if [ "$SIZE" -ge 52428800 ]; then
+            echo "ERROR: Image size ${SIZE} exceeds 52428800 byte limit" >&2
+            exit 1
+          fi
+
+          IMG_USER=$(docker image inspect "${{ env.LOCAL_IMAGE }}" --format '{{.Config.User}}')
+          echo "Image User: ${IMG_USER}"
+          UID_PART="${IMG_USER%%:*}"
+          if [ -z "$IMG_USER" ] || [ "$UID_PART" = "0" ] || [ "$UID_PART" = "root" ]; then
+            echo "ERROR: Container user must be non-root, got '${IMG_USER}'" >&2
+            exit 1
+          fi
+
+      - name: Smoke-test container binary
+        run: docker run --rm "${{ env.LOCAL_IMAGE }}" --version
+
+      - name: Authenticate to Google Cloud
+        if: github.event_name != 'pull_request' && vars.CONTAINER_IMAGE != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.SERVICE_ACCOUNT_EMAIL }}
+
+      - name: Set up gcloud SDK
+        if: github.event_name != 'pull_request' && vars.CONTAINER_IMAGE != ''
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker registry credentials and push image
+        if: github.event_name != 'pull_request' && vars.CONTAINER_IMAGE != ''
+        env:
+          CONTAINER_IMAGE: ${{ vars.CONTAINER_IMAGE }}
+        run: |
+          REGISTRY="${CONTAINER_IMAGE%%/*}"
+          gcloud auth configure-docker "$REGISTRY" --quiet
+          docker tag "${{ env.LOCAL_IMAGE }}" "${CONTAINER_IMAGE}:${{ github.sha }}"
+          docker tag "${{ env.LOCAL_IMAGE }}" "${CONTAINER_IMAGE}:latest"
+          docker push "${CONTAINER_IMAGE}:${{ github.sha }}"
+          docker push "${CONTAINER_IMAGE}:latest"

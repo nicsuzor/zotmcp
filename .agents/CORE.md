@@ -1,75 +1,67 @@
-# ZotMCP — Developer & Agent Reference
+# ZotMCP v2 — Developer & Agent Reference
 
 ## Path Discovery
 
-To discover project locations, read `.agents/INDEX.md` in the relevant repo. A missing or stale index is NOT a hard HALT — if you are already inside a mounted worktree, fall back to the repo's README/CLAUDE.md and top-level layout, and refresh the index where you can.
+Read `.agents/INDEX.md` for repository layout and documentation locations.
 
-## Fail-Fast / Halt Rule (ENFORCED)
+## Fail-Fast / Halt Rule
 
-If you cannot do what was asked, **STOP and report** — do NOT search broadly, do NOT invent workarounds.
+If you cannot do what was asked, **stop and report** — do not search broadly or invent workarounds.
 
-- **Missing Paths**: If a documented path does not exist, HALT.
-- **No Broad Grep**: Never grep `$HOME` or `/` to find source repos or documents. Use `.agents/INDEX.md` for discovery.
-- **Tool Failures**: If a tool doesn't work as documented, report the failure — do not invent alternatives.
-- **Ambiguity**: If instructions conflict or are ambiguous, ask for clarification.
+- **Missing Paths**: If a documented path does not exist, halt and report.
+- **No Broad Grep**: Never grep `$HOME` or `/` to locate files; use `.agents/INDEX.md` and workspace-relative paths.
+- **Tool Failures**: Report tool or command failures verbatim rather than bypassing checks.
+- **Hermetic Tests Only**: Never touch live external Zotero accounts, live Gemini endpoints, or live OpenAlex APIs in automated tests. All tests must run against hermetic local mock HTTP servers and temporary storage directories.
 
 ## Overview
-ZotMCP is an MCP (Model Context Protocol) server providing semantic search and literature review capabilities for a shared Zotero academic library ("prosocial" group library) combined with discovery features through the OpenAlex API (240M+ papers).
 
-The system uses:
-- **FastMCP** for the server framework.
-- **Buttermilk** for the vectorization pipeline.
-- **Google gemini-embedding-001** (3072 dimensions) for semantic embeddings.
-- **ChromaDB** (`prosocial_zot` collection) for storing vectorized chunks.
-- **OpenAlex** for fetching citation data, references, and external works.
+ZotMCP v2.0.0 is a clean-break Rust replacement for the legacy Python implementation (zero backwards compatibility). It builds as a single static binary (`zotmcp`) with zero runtime dependencies on Python, `uv`, `poppler-utils`, or external vector database services.
 
-## Core Setup & Requirements
-- **Python**: `>=3.12, <3.14`. Dependency management is handled exclusively by **`uv`**.
-- **System Dependencies**: The vectorization pipeline requires `poppler-utils` (e.g., `sudo apt-get install poppler-utils`) for PDF text extraction.
-- **Authentication**: Requires Google credentials (`gcloud auth application-default login`) for accessing Cloud resources (ChromaDB vectors).
-- **Vector DB Initialization**: Download existing vectors via `uvx --from git+https://github.com/nicsuzor/zotmcp.git zotmcp-download` (~8GB).
+Core stack:
+- **Protocol**: MCP `2026-07-28` (`stdio` and Streamable HTTP via `axum`) + Stage 3 OpenTelemetry (`tracing` + `opentelemetry-otlp`)
+- **Storage**: Embedded SQLite in WAL mode with FTS5 (`rusqlite` bundled) + scalar-quantized int8 vector store (`vectors.sq8`)
+- **Retrieval**: 3-arm hybrid search (dense `gemini-embedding-001` int8 cosine similarity + FTS5 BM25 + exact/fuzzy metadata matching) fused via Reciprocal Rank Fusion (RRF)
+- **Full-Text Pipeline**: Two-tier extraction — Zotero `/fulltext` endpoint first, pure-Rust `lopdf` PDF extraction fallback
+- **Libraries**: Multi-library profile support with incremental Zotero API v3 sync
+- **External Discovery**: OpenAlex API integration
 
-## Available MCP Tools
-Agents interacting with this server have access to 13 specialized tools:
+## CLI Surface
 
-### Zotero Library Search & Retrieval (Internal)
-- `search`: Semantic search across the internal Zotero library (primary tool).
-- `search_by_citation_key`: Find specific library item by its citation key.
-- `search_by_doi`: Find library item by DOI.
-- `search_library_by_author`: Find all works by a specific author in the Zotero library.
-- `get_item`: Retrieve full text and metadata by Zotero key.
-- `get_similar_items`: Find related works within the library using embedding similarity.
+- `zotmcp serve --transport http|stdio` — Start the MCP server on Streamable HTTP (`0.0.0.0:8024` by default) or newline-delimited JSON-RPC over `stdio`.
+- `zotmcp sync --once` — Perform a single incremental sync of configured Zotero library profiles into SQLite + `vectors.sq8`, then exit.
+- `zotmcp --version` / `zotmcp --help` — Print version or command usage.
 
-### OpenAlex Discovery (External)
-- `search_papers`: Search the OpenAlex database for papers beyond the internal library.
-- `get_paper_details`: Get full metadata and details for a specific OpenAlex paper ID.
-- `get_paper_citations`: Retrieve forward citations for a paper from OpenAlex.
-- `get_referenced_works`: Retrieve backward references (works cited by) for a paper from OpenAlex.
-- `search_openalex_author`: Discover papers by a specific author in OpenAlex.
+In `--transport stdio` mode, `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 messages. All logs and diagnostics must go to `stderr`.
 
-### System & Server Info
-- `get_collection_info`: Retrieve library statistics and metadata.
-- `get_version_info`: Server version information.
+## Converged 10-Tool MCP (`2026-07-28`) Surface
 
-## Repository Structure
-- `src/zotmcp/`: Main application code, MCP server definitions, processing modules.
-  - `conf/`: YAML configurations (`mcp.yaml`, `zotero.yaml`, `vectorize.yaml`, `reprocess.yaml`).
-- `src/tests/`: Test suite utilizing `pytest`. Contains fixtures and test cases.
-- `scripts/`: Utility scripts for operations and maintenance (e.g., `build.sh`, `process_single_doc.py`, `remove_corrupt_docs.py`, `clear_caches.py`).
-- `deploy/`: Docker deployment files (`Dockerfile`, `entrypoint.sh`).
-- `docs/`: API and process documentation (e.g., `lib/openalex-api.md`).
+### Library Retrieval & Inspection
+1. `search_library` — 3-arm hybrid search (semantic + FTS5 BM25 + metadata/fuzzy) across indexed library profiles.
+2. `get_item` — Retrieve item metadata, identifiers, collections, tags, and abstract by item key or citation key.
+3. `read_fulltext` — Read chunked or paginated full text for a library item.
+4. `list_collections` — List Zotero collections and item counts for a library profile.
+5. `library_status` — Report local index statistics, sync cursor/version, and profile health.
+
+### Ingestion & Library Write-Back
+6. `ingest_work` — Create or resolve a bibliographic work in Zotero (and optionally index locally).
+7. `update_item` — Update metadata fields or tags on an existing Zotero item non-destructively.
+8. `attach_pdf` — Upload and attach a PDF file to an existing Zotero item and extract/index full text.
+9. `add_note` — Attach a structured child note to an existing Zotero item.
+
+### External Discovery
+10. `query_openalex` — Unified OpenAlex discovery tool (search works, inspect work details, forward citations, referenced works, and author publications) with lean payload projections.
 
 ## Development & Testing Workflow
-- **Commands**: Always use `uv run <command>` for Python execution.
-- **Testing**: Run tests with `uv run pytest`. Testing methodology strictly follows TDD using **live data and live APIs only (no mocks)**.
-- **Configuration**: Configuration uses hierarchical YAML via Buttermilk/Pydantic, located in `src/zotmcp/conf/`.
-- **Docker**: Build via `bash scripts/build.sh`. The Docker image comes with `poppler-utils` pre-installed.
 
-## Data Processing & Corruption Recovery Workflow
-The ingestion pipeline automatically downloads PDFs from Zotero, extracts text, chunks it semantically (~1000 tokens with 250 overlap), and generates LLM-based citations.
+- **Format check**: `cargo fmt --all -- --check`
+- **Lint check**: `cargo clippy --workspace --all-targets -- -D warnings`
+- **Test suite**: `cargo test --workspace`
 
-When documents are corrupted, agents should follow the Reprocessing Workflow:
-1. **Remove**: Clear corrupted document vectors from ChromaDB via `scripts/remove_corrupt_docs.py` (use `--execute` to apply).
-2. **Clear Caches**: Remove associated cached PDFs and records using `scripts/clear_caches.py` (use `--execute`).
-3. **Reprocess**: Process the documents through the complete pipeline with `scripts/process_single_doc.py <ZOTERO_ID>`.
-4. **Quality Threshold**: Configurable in `conf/vectorize.yaml` (e.g., `corruption_threshold: 80.0`). Documents with >=80% corrupt chunks are discarded automatically.
+All tests must remain hermetic:
+- Use ephemeral temp directories (`std::env::temp_dir()`) for `ZOTMCP_DB_PATH` and `ZOTMCP_VECTORS_PATH`.
+- Use local mock HTTP servers (`axum` / `tokio::net::TcpListener`) for Zotero, Gemini, and OpenAlex APIs.
+- Keep `stdout` free of tracing/log output in `stdio` transport.
+
+## Public Repository Hygiene
+
+This is a public repository. Never commit private domains, internal task/note IDs, session UUIDs, internal agent names, personal workstation paths, or hardcoded cloud project/bucket identifiers.
