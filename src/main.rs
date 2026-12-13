@@ -67,8 +67,14 @@ async fn run() -> Result<()> {
 
     let (embed_queue, worker_handle) =
         spawn_embedding_worker(db.clone(), vectors.clone(), embedder.clone());
-    let zotero = ZoteroClient::new(profile.clone(), http);
-    let sync_engine = SyncEngine::new(zotero, db.clone(), vectors.clone(), embed_queue, ocr);
+    let zotero = ZoteroClient::new(profile.clone(), http.clone());
+    let sync_engine = SyncEngine::new(
+        zotero,
+        db.clone(),
+        vectors.clone(),
+        embed_queue.clone(),
+        ocr.clone(),
+    );
 
     match cli.command {
         Commands::Sync(args) => {
@@ -95,16 +101,19 @@ async fn run() -> Result<()> {
                 None
             };
 
-            let state = AppState {
+            let state = AppState::new(
                 config,
                 profile,
                 db,
                 vectors,
                 embedder,
                 reranker,
-                stream_connected: sync_engine.stream_connected.clone(),
-                telemetry: telemetry.clone(),
-            };
+                sync_engine.stream_connected.clone(),
+                telemetry.clone(),
+                http,
+                embed_queue,
+                ocr,
+            );
 
             let res = match args.transport {
                 Transport::Stdio => run_stdio(state).await,

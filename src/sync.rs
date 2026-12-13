@@ -1,7 +1,7 @@
 //! Delta sync engine, WebSocket stream subscriber, Tier-1/Tier-2 PDF indexing, and async embedding worker.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -62,20 +62,34 @@ pub struct SyncReport {
 #[derive(Clone, Debug)]
 pub struct EmbeddingQueue {
     tx: mpsc::Sender<EmbedJob>,
+    pending: Arc<AtomicUsize>,
 }
 
 impl EmbeddingQueue {
     pub async fn enqueue(&self, job: EmbedJob) -> Result<()> {
-        self.tx
-            .send(job)
-            .await
-            .map_err(|e| ZotError::Model(format!("embedding worker channel closed: {e}")))
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = self.tx.send(job).await {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(ZotError::Model(format!(
+                "embedding worker channel closed: {e}"
+            )));
+        }
+        Ok(())
     }
 
     pub fn try_enqueue(&self, job: EmbedJob) -> Result<()> {
-        self.tx
-            .try_send(job)
-            .map_err(|e| ZotError::Model(format!("embedding queue full or closed: {e}")))
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = self.tx.try_send(job) {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(ZotError::Model(format!(
+                "embedding queue full or closed: {e}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn pending_jobs(&self) -> usize {
+        self.pending.load(Ordering::SeqCst)
     }
 }
 
@@ -87,6 +101,8 @@ pub fn spawn_embedding_worker(
     embedder: Option<Arc<dyn Embedder>>,
 ) -> (EmbeddingQueue, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<EmbedJob>(EMBED_QUEUE_CAPACITY);
+    let pending = Arc::new(AtomicUsize::new(0));
+    let pending_worker = pending.clone();
     let handle = tokio::spawn(async move {
         let cx = Context::new();
         while let Some(job) = rx.recv().await {
@@ -94,12 +110,13 @@ pub fn spawn_embedding_worker(
             if let Err(err) = &res {
                 tracing::warn!(item_key = %job.item_key, error = %err, "embedding job failed");
             }
+            pending_worker.fetch_sub(1, Ordering::SeqCst);
             if let Some(done_tx) = job.done {
                 let _ = done_tx.send(res);
             }
         }
     });
-    (EmbeddingQueue { tx }, handle)
+    (EmbeddingQueue { tx, pending }, handle)
 }
 
 async fn process_embed_job(
@@ -462,141 +479,31 @@ impl SyncEngine {
         report: &mut SyncReport,
         cx: &Context,
     ) -> Result<()> {
-        let target_item_key = info
-            .parent_item_key
-            .clone()
-            .unwrap_or_else(|| info.attachment_key.clone());
-        let parent_item = self.db.get_item(&target_item_key)?;
-
-        let remote_ft = self
-            .zotero
-            .get_item_fulltext(&info.attachment_key, cx)
-            .await?;
-
-        let tier1_complete = remote_ft.as_ref().is_some_and(|ft| {
-            !ft.content.trim().is_empty()
-                && (ft.total_pages == 0 || ft.indexed_pages >= ft.total_pages)
-        });
-
-        let (pages, indexed_pages, total_pages, indexed_chars, source) = if tier1_complete {
-            let ft = remote_ft.unwrap();
-            let pages = split_zotero_fulltext_pages(&ft.content);
-            let indexed_chars: u64 = pages.iter().map(|(_, t)| t.chars().count() as u64).sum();
-            let indexed_pages = if ft.indexed_pages > 0 {
-                ft.indexed_pages
-            } else {
-                pages.len() as u32
-            };
-            let total_pages = ft.total_pages.max(indexed_pages);
+        let outcome = sync_or_extract_attachment_fulltext(
+            &self.zotero,
+            &self.db,
+            &self.vectors,
+            &self.embed_queue,
+            self.ocr.as_deref(),
+            &info.attachment_key,
+            info.parent_item_key.as_deref(),
+            library_id,
+            info.version,
+            cx,
+        )
+        .await?;
+        let Some(out) = outcome else {
+            return Ok(());
+        };
+        if out.used_tier1 {
             report.fulltext_tier1 += 1;
-            (pages, indexed_pages, total_pages, indexed_chars, "zotero")
         } else {
-            // Tier 2: download attachment PDF, extract pages cleanly, and write back PUT /fulltext
-            let pdf_bytes = match self
-                .zotero
-                .download_attachment_file(&info.attachment_key, cx)
-                .await
-            {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!(attachment_key = %info.attachment_key, error = %err, "failed to download attachment PDF");
-                    return Ok(());
-                }
-            };
-            let extracted = extract_pdf_with_ocr_fallback(
-                &pdf_bytes,
-                self.ocr.as_deref(),
-                DEFAULT_MIN_AVG_CHARS_PER_PAGE,
-                cx,
-            )
-            .await?;
             report.fulltext_tier2_extracted += 1;
-
-            let combined = extracted.combined_text();
-            if !combined.is_empty() {
-                match self
-                    .zotero
-                    .put_fulltext(
-                        &info.attachment_key,
-                        &combined,
-                        extracted.indexed_pages,
-                        extracted.total_pages,
-                        None,
-                        cx,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        report.fulltext_writebacks += 1;
-                    }
-                    Err(ZotError::Upstream { status: 403, .. }) => {
-                        tracing::warn!(
-                            attachment_key = %info.attachment_key,
-                            "API key lacks write access for PUT /fulltext writeback; kept local extraction"
-                        );
-                    }
-                    Err(err) => return Err(err),
-                }
+            if out.wrote_back {
+                report.fulltext_writebacks += 1;
             }
-
-            let src = if extracted.used_ocr { "ocr" } else { "lopdf" };
-            (
-                extracted.pages,
-                extracted.indexed_pages,
-                extracted.total_pages,
-                extracted.indexed_chars,
-                src,
-            )
-        };
-
-        self.db.upsert_fulltext(&FulltextRecord {
-            attachment_key: info.attachment_key.clone(),
-            parent_item_key: info.parent_item_key.clone(),
-            library_id: library_id.to_string(),
-            pages: pages.clone(),
-            indexed_pages,
-            total_pages,
-            indexed_chars,
-            source: source.to_string(),
-            version: info.version,
-        })?;
-
-        let (title, creators, year) = parent_item
-            .as_ref()
-            .map(|p| (p.title.as_str(), p.creators.as_str(), p.year))
-            .unwrap_or(("", "", None));
-        let meta = ChunkMetadata {
-            item_key: &target_item_key,
-            attachment_key: Some(&info.attachment_key),
-            title,
-            creators,
-            year,
-        };
-        let new_chunks = chunk_pages(&pages, &meta, ChunkConfig::default());
-        let (old_ids, inserted_chunks) =
-            self.db
-                .replace_chunks(&target_item_key, &info.attachment_key, &new_chunks)?;
-
-        if !old_ids.is_empty() {
-            let mut guard = self
-                .vectors
-                .write()
-                .map_err(|_| ZotError::VectorStore("vector store rwlock poisoned".to_string()))?;
-            guard.remove_chunk_ids(&old_ids)?;
         }
-
-        report.chunks_queued += inserted_chunks.len();
-        self.embed_queue
-            .enqueue(EmbedJob {
-                item_key: target_item_key,
-                chunks: inserted_chunks,
-                indexed_pages,
-                total_pages,
-                indexed_chars,
-                done: None,
-            })
-            .await?;
-
+        report.chunks_queued += out.chunks_queued;
         Ok(())
     }
 
@@ -719,6 +626,157 @@ impl SyncEngine {
 }
 
 #[derive(Debug, Clone)]
+pub struct FulltextSyncOutcome {
+    pub record: FulltextRecord,
+    pub used_tier1: bool,
+    pub wrote_back: bool,
+    pub chunks_queued: usize,
+}
+
+/// Shared Tier-1 (`/fulltext`) -> Tier-2 (`lopdf` + optional OCR + `PUT /fulltext`) extraction,
+/// SQLite/FTS5 chunk write-through, and async embedding enqueue for both `sync_once` and `read_fulltext`.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_or_extract_attachment_fulltext(
+    zotero: &ZoteroClient,
+    db: &Database,
+    vectors: &Arc<RwLock<VectorStore>>,
+    embed_queue: &EmbeddingQueue,
+    ocr: Option<&dyn OcrProvider>,
+    attachment_key: &str,
+    parent_item_key: Option<&str>,
+    library_id: &str,
+    version: u64,
+    cx: &Context,
+) -> Result<Option<FulltextSyncOutcome>> {
+    let target_item_key = parent_item_key
+        .map(str::to_string)
+        .unwrap_or_else(|| attachment_key.to_string());
+    let parent_item = db.get_item(&target_item_key)?;
+
+    let remote_ft = zotero.get_item_fulltext(attachment_key, cx).await?;
+
+    let tier1_complete = remote_ft.as_ref().is_some_and(|ft| {
+        !ft.content.trim().is_empty() && (ft.total_pages == 0 || ft.indexed_pages >= ft.total_pages)
+    });
+
+    let mut used_tier1 = false;
+    let mut wrote_back = false;
+    let (pages, indexed_pages, total_pages, indexed_chars, source) = if tier1_complete {
+        used_tier1 = true;
+        let ft = remote_ft.unwrap();
+        let pages = split_zotero_fulltext_pages(&ft.content);
+        let indexed_chars: u64 = pages.iter().map(|(_, t)| t.chars().count() as u64).sum();
+        let indexed_pages = if ft.indexed_pages > 0 {
+            ft.indexed_pages
+        } else {
+            pages.len() as u32
+        };
+        let total_pages = ft.total_pages.max(indexed_pages);
+        (pages, indexed_pages, total_pages, indexed_chars, "zotero")
+    } else {
+        let pdf_bytes = match zotero.download_attachment_file(attachment_key, cx).await {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(attachment_key = %attachment_key, error = %err, "failed to download attachment PDF");
+                return Ok(None);
+            }
+        };
+        let extracted =
+            extract_pdf_with_ocr_fallback(&pdf_bytes, ocr, DEFAULT_MIN_AVG_CHARS_PER_PAGE, cx)
+                .await?;
+
+        let combined = extracted.combined_text();
+        if !combined.is_empty() {
+            match zotero
+                .put_fulltext(
+                    attachment_key,
+                    &combined,
+                    extracted.indexed_pages,
+                    extracted.total_pages,
+                    None,
+                    cx,
+                )
+                .await
+            {
+                Ok(_) => {
+                    wrote_back = true;
+                }
+                Err(ZotError::Upstream { status: 403, .. }) => {
+                    tracing::warn!(
+                        attachment_key = %attachment_key,
+                        "API key lacks write access for PUT /fulltext writeback; kept local extraction"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let src = if extracted.used_ocr { "ocr" } else { "lopdf" };
+        (
+            extracted.pages,
+            extracted.indexed_pages,
+            extracted.total_pages,
+            extracted.indexed_chars,
+            src,
+        )
+    };
+
+    let record = FulltextRecord {
+        attachment_key: attachment_key.to_string(),
+        parent_item_key: parent_item_key.map(str::to_string),
+        library_id: library_id.to_string(),
+        pages: pages.clone(),
+        indexed_pages,
+        total_pages,
+        indexed_chars,
+        source: source.to_string(),
+        version,
+    };
+    db.upsert_fulltext(&record)?;
+
+    let (title, creators, year) = parent_item
+        .as_ref()
+        .map(|p| (p.title.as_str(), p.creators.as_str(), p.year))
+        .unwrap_or(("", "", None));
+    let meta = ChunkMetadata {
+        item_key: &target_item_key,
+        attachment_key: Some(attachment_key),
+        title,
+        creators,
+        year,
+    };
+    let new_chunks = chunk_pages(&pages, &meta, ChunkConfig::default());
+    let (old_ids, inserted_chunks) =
+        db.replace_chunks(&target_item_key, attachment_key, &new_chunks)?;
+
+    if !old_ids.is_empty() {
+        let mut guard = vectors
+            .write()
+            .map_err(|_| ZotError::VectorStore("vector store rwlock poisoned".to_string()))?;
+        guard.remove_chunk_ids(&old_ids)?;
+    }
+
+    let chunks_queued = inserted_chunks.len();
+    embed_queue
+        .enqueue(EmbedJob {
+            item_key: target_item_key,
+            chunks: inserted_chunks,
+            indexed_pages,
+            total_pages,
+            indexed_chars,
+            done: None,
+        })
+        .await?;
+
+    Ok(Some(FulltextSyncOutcome {
+        record,
+        used_tier1,
+        wrote_back,
+        chunks_queued,
+    }))
+}
+
+#[derive(Debug, Clone)]
 struct AttachmentInfo {
     attachment_key: String,
     parent_item_key: Option<String>,
@@ -777,7 +835,7 @@ fn parse_collection(raw: &Value, library_id: &str) -> Option<CollectionRecord> {
     })
 }
 
-fn parse_item_record(raw: &Value, library_id: &str) -> Option<ItemRecord> {
+pub(crate) fn parse_item_record(raw: &Value, library_id: &str) -> Option<ItemRecord> {
     let data = raw.get("data").unwrap_or(raw);
     let item_key = raw
         .get("key")

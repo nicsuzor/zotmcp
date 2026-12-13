@@ -274,6 +274,8 @@ pub struct ItemSqlFilter {
     pub citation_key: Option<String>,
     pub citation_keys: Option<Vec<String>>,
     pub collection_key: Option<String>,
+    /// When `None` or `Some(true)`, match `collection_key` and all descendant collections.
+    pub recursive_collections: Option<bool>,
     pub tags: Option<Vec<String>>,
     pub item_type: Option<String>,
     pub year_from: Option<i32>,
@@ -314,6 +316,44 @@ pub struct LibraryStats {
     pub partial_items: u64,
     pub last_version: u64,
     pub server_id: Option<String>,
+}
+
+/// Per-item-type breakdown row returned by `library_detailed_status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemTypeCount {
+    pub item_type: String,
+    pub count: u64,
+}
+
+/// Exact library-scoped SQLite status summary returned by `library_status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryDetailedStatus {
+    pub total_items: u64,
+    pub indexed_fulltext_items: u64,
+    pub partial_stub_items: u64,
+    pub total_chunks: u64,
+    pub collection_count: u64,
+    pub library_version: u64,
+    pub server_id: Option<String>,
+    pub item_types: Vec<ItemTypeCount>,
+}
+
+/// Collection summary returned by `list_collections_browser`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionEntry {
+    pub collection_key: String,
+    pub library_id: String,
+    pub name: String,
+    pub parent_key: Option<String>,
+    pub version: u64,
+    pub item_count: Option<u64>,
+}
+
+/// Notes and annotations attached to a bibliographic item.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemNotesAndAnnotations {
+    pub notes: Vec<NoteRecord>,
+    pub annotations: Vec<AnnotationRecord>,
 }
 
 /// Thread-safe handle to SQLite WAL database (`zotmcp.db`).
@@ -1219,12 +1259,16 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let descendants = self.collection_descendants(col_key)?;
-            let ph = vec!["?"; descendants.len()].join(",");
+            let target_cols = if filter.recursive_collections.unwrap_or(true) {
+                self.collection_descendants(col_key)?
+            } else {
+                vec![col_key.to_string()]
+            };
+            let ph = vec!["?"; target_cols.len()].join(",");
             clauses.push(format!(
                 "EXISTS (SELECT 1 FROM item_collections ic WHERE ic.item_key = i.item_key AND ic.collection_key IN ({ph}))"
             ));
-            for d in descendants {
+            for d in target_cols {
                 values.push(SqlValue::Text(d));
             }
         }
@@ -1466,6 +1510,343 @@ impl Database {
         Ok(row)
     }
 
+    /// List persisted `SEP-2663` MCP tasks ordered newest first.
+    pub fn list_mcp_tasks(&self, limit: usize) -> Result<Vec<McpTaskRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT task_id, status, status_message, tool_name, request_json,
+                   result_json, created_at, updated_at, ttl_ms, poll_interval_ms
+            FROM mcp_tasks
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_mcp_task)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Update an existing `SEP-2663` task record's mutable fields, returning `false` if not found.
+    pub fn update_mcp_task(&self, task: &McpTaskRecord) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            r#"
+            UPDATE mcp_tasks
+            SET status = ?2,
+                status_message = ?3,
+                result_json = ?4,
+                updated_at = ?5,
+                ttl_ms = ?6,
+                poll_interval_ms = ?7
+            WHERE task_id = ?1
+            "#,
+            params![
+                task.task_id,
+                task.status,
+                task.status_message,
+                task.result_json,
+                task.updated_at,
+                task.ttl_ms,
+                task.poll_interval_ms,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Look up an item in `library_id` (if non-empty) by `item_key`, normalized `doi`, or `citation_key`.
+    pub fn find_item_by_identifier(
+        &self,
+        library_id: &str,
+        item_key: Option<&str>,
+        doi: Option<&str>,
+        citation_key: Option<&str>,
+    ) -> Result<Option<ItemRecord>> {
+        let conn = self.lock()?;
+        let query_key = |column_pred: &str, value: String| -> Result<Option<String>> {
+            let mut vals = vec![SqlValue::Text(value)];
+            let lib_sql = push_lib_filter(library_id, "", &mut vals);
+            let sql = format!(
+                "SELECT item_key FROM items WHERE {column_pred}{lib_sql} \
+                 ORDER BY CASE WHEN item_type NOT IN ('attachment', 'note', 'annotation') THEN 0 ELSE 1 END, version DESC LIMIT 1"
+            );
+            conn.query_row(&sql, params_from_iter(vals), |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(ZotError::from)
+        };
+
+        let mut matched_key: Option<String> = None;
+
+        if let Some(key) = item_key.map(str::trim).filter(|s| !s.is_empty()) {
+            matched_key = query_key("item_key = ?", key.to_string())?;
+        }
+
+        if matched_key.is_none() {
+            if let Some(raw_doi) = doi.map(str::trim).filter(|s| !s.is_empty()) {
+                let norm =
+                    normalize_doi(raw_doi).unwrap_or_else(|| raw_doi.trim().to_ascii_lowercase());
+                matched_key = query_key("doi = ?", norm)?;
+            }
+        }
+
+        if matched_key.is_none() {
+            if let Some(ck) = citation_key.map(str::trim).filter(|s| !s.is_empty()) {
+                matched_key = query_key("citation_key = ?", ck.to_string())?;
+                if matched_key.is_none() {
+                    matched_key = query_key("LOWER(citation_key) = LOWER(?)", ck.to_string())?;
+                }
+            }
+        }
+
+        match matched_key {
+            Some(k) => get_item_with_conn(&conn, &k),
+            None => Ok(None),
+        }
+    }
+
+    /// Return child attachment records belonging to `parent_key` within `library_id` (if non-empty).
+    pub fn get_child_attachments(
+        &self,
+        library_id: &str,
+        parent_key: &str,
+    ) -> Result<Vec<ItemRecord>> {
+        let conn = self.lock()?;
+        let mut vals = vec![SqlValue::Text(parent_key.trim().to_string())];
+        let lib_sql = push_lib_filter(library_id, "", &mut vals);
+        let sql = format!(
+            "SELECT item_key FROM items WHERE parent_item_key = ? AND item_type = 'attachment'{lib_sql} ORDER BY item_key ASC"
+        );
+        let keys: Vec<String> = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(vals), |r| r.get::<_, String>(0))?;
+            let mut ks = Vec::new();
+            for r in rows {
+                ks.push(r?);
+            }
+            ks
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(item) = get_item_with_conn(&conn, &k)? {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch all child notes and PDF annotations associated with `item_key` in `library_id` (if non-empty).
+    pub fn get_item_notes_and_annotations(
+        &self,
+        library_id: &str,
+        item_key: &str,
+    ) -> Result<ItemNotesAndAnnotations> {
+        let conn = self.lock()?;
+        let key_trimmed = item_key.trim();
+
+        let mut note_vals = vec![SqlValue::Text(key_trimmed.to_string())];
+        let note_lib_sql = push_lib_filter(library_id, "", &mut note_vals);
+        let note_sql = format!(
+            "SELECT note_key, parent_item_key, library_id, content_hash, body_text, version \
+             FROM notes WHERE parent_item_key = ?{note_lib_sql} ORDER BY version DESC, note_key ASC"
+        );
+        let mut notes = Vec::new();
+        {
+            let mut stmt = conn.prepare(&note_sql)?;
+            let rows = stmt.query_map(params_from_iter(note_vals), |r| {
+                Ok(NoteRecord {
+                    note_key: r.get(0)?,
+                    parent_item_key: r.get(1)?,
+                    library_id: r.get(2)?,
+                    content_hash: r.get(3)?,
+                    body_text: r.get(4)?,
+                    version: r.get::<_, i64>(5)? as u64,
+                })
+            })?;
+            for r in rows {
+                notes.push(r?);
+            }
+        }
+
+        let mut ann_vals = vec![SqlValue::Text(key_trimmed.to_string())];
+        let ann_lib_sql = push_lib_filter(library_id, "", &mut ann_vals);
+        let ann_sql = format!(
+            "SELECT annotation_key, parent_item_key, attachment_key, library_id, \
+                    annotation_type, text, comment, page_label, color, version, raw_json \
+             FROM annotations \
+             WHERE (parent_item_key = ?1 OR attachment_key IN (\
+                 SELECT item_key FROM items WHERE parent_item_key = ?1 AND item_type = 'attachment'\
+             )){ann_lib_sql} \
+             ORDER BY version DESC, annotation_key ASC"
+        );
+        let mut annotations = Vec::new();
+        {
+            let mut stmt = conn.prepare(&ann_sql)?;
+            let rows = stmt.query_map(params_from_iter(ann_vals), |r| {
+                Ok(AnnotationRecord {
+                    annotation_key: r.get(0)?,
+                    parent_item_key: r.get(1)?,
+                    attachment_key: r.get(2)?,
+                    library_id: r.get(3)?,
+                    annotation_type: r.get(4)?,
+                    text: r.get(5)?,
+                    comment: r.get(6)?,
+                    page_label: r.get(7)?,
+                    color: r.get(8)?,
+                    version: r.get::<_, i64>(9)? as u64,
+                    raw_json: r.get(10)?,
+                })
+            })?;
+            for r in rows {
+                annotations.push(r?);
+            }
+        }
+
+        Ok(ItemNotesAndAnnotations { notes, annotations })
+    }
+
+    /// Resolve human-readable collection names for `item_key` in `library_id` (if non-empty).
+    pub fn get_item_collection_names(
+        &self,
+        library_id: &str,
+        item_key: &str,
+    ) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut vals = vec![SqlValue::Text(item_key.trim().to_string())];
+        let lib_sql = push_lib_filter(library_id, "c.", &mut vals);
+        let sql = format!(
+            "SELECT c.name FROM item_collections ic \
+             JOIN collections c ON c.collection_key = ic.collection_key \
+             WHERE ic.item_key = ?{lib_sql} \
+             ORDER BY c.name ASC, c.collection_key ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Browse collections with optional substring search, parent filter, import-collection hiding, and item counts.
+    pub fn list_collections_browser(
+        &self,
+        library_id: &str,
+        query: Option<&str>,
+        parent_key: Option<&str>,
+        exclude_imports: bool,
+        include_counts: bool,
+    ) -> Result<Vec<CollectionEntry>> {
+        let conn = self.lock()?;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut vals: Vec<SqlValue> = vec![SqlValue::Integer(i64::from(include_counts))];
+
+        let lib_filter = library_id.trim();
+        if !lib_filter.is_empty() {
+            clauses.push("c.library_id = ?".to_string());
+            vals.push(SqlValue::Text(lib_filter.to_string()));
+        }
+
+        if let Some(pk) = parent_key {
+            let trimmed = pk.trim();
+            if trimmed.is_empty() {
+                clauses.push("c.parent_key IS NULL".to_string());
+            } else {
+                clauses.push("c.parent_key = ?".to_string());
+                vals.push(SqlValue::Text(trimmed.to_string()));
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            "1=1".to_string()
+        } else {
+            clauses.join(" AND ")
+        };
+
+        let sql = format!(
+            r#"
+            SELECT c.collection_key,
+                   c.library_id,
+                   c.name,
+                   c.parent_key,
+                   c.version,
+                   CASE WHEN ? THEN (
+                       SELECT COUNT(DISTINCT ic.item_key)
+                       FROM item_collections ic
+                       JOIN items i ON i.item_key = ic.item_key
+                       WHERE ic.collection_key = c.collection_key
+                         AND i.item_type NOT IN ('attachment', 'note', 'annotation')
+                   ) ELSE NULL END AS item_count
+            FROM collections c
+            WHERE {where_sql}
+            ORDER BY c.name ASC, c.collection_key ASC
+            "#
+        );
+
+        let folded_query = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(fold_diacritics);
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), |r| {
+            Ok(CollectionEntry {
+                collection_key: r.get(0)?,
+                library_id: r.get(1)?,
+                name: r.get(2)?,
+                parent_key: r.get(3)?,
+                version: r.get::<_, i64>(4)? as u64,
+                item_count: r.get::<_, Option<i64>>(5)?.map(|c| c as u64),
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let entry = r?;
+            if exclude_imports && is_import_collection_name(&entry.name) {
+                continue;
+            }
+            if let Some(ref fq) = folded_query {
+                let name_match = fold_diacritics(&entry.name).contains(fq.as_str());
+                let key_match = entry
+                    .collection_key
+                    .to_ascii_lowercase()
+                    .contains(fq.as_str());
+                if !name_match && !key_match {
+                    continue;
+                }
+            }
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    /// Return `true` if `citekey` is already used by a bibliographic item in `library_id` (if non-empty).
+    pub fn is_citation_key_taken(&self, library_id: &str, citekey: &str) -> Result<bool> {
+        let trimmed = citekey.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock()?;
+        let mut vals = vec![SqlValue::Text(trimmed.to_string())];
+        let lib_sql = push_lib_filter(library_id, "", &mut vals);
+        let sql = format!(
+            "SELECT EXISTS(\
+                SELECT 1 FROM items \
+                WHERE citation_key = ? \
+                  AND item_type NOT IN ('attachment', 'note', 'annotation'){lib_sql}\
+            )"
+        );
+        let taken: i64 = conn.query_row(&sql, params_from_iter(vals), |r| r.get(0))?;
+        Ok(taken != 0)
+    }
+
     pub fn library_stats(&self, library_id: &str) -> Result<LibraryStats> {
         let conn = self.lock()?;
         let item_count: i64 = conn.query_row(
@@ -1505,6 +1886,89 @@ impl Database {
             partial_items: partial_items as u64,
             last_version,
             server_id,
+        })
+    }
+
+    /// Compute exact SQLite counts scoped to `library_id` (or all libraries if `library_id` is empty).
+    pub fn library_detailed_status(&self, library_id: &str) -> Result<LibraryDetailedStatus> {
+        let conn = self.lock()?;
+        let lib = library_id.trim();
+
+        let query_count = |base_sql: &str, alias: &str| -> Result<u64> {
+            let mut vals = Vec::new();
+            let lib_sql = push_lib_filter(lib, alias, &mut vals);
+            let sql = format!("{base_sql}{lib_sql}");
+            let count: i64 = conn.query_row(&sql, params_from_iter(vals), |r| r.get(0))?;
+            Ok(count as u64)
+        };
+
+        let total_items = query_count(
+            "SELECT COUNT(*) FROM items i WHERE i.item_type NOT IN ('attachment', 'note', 'annotation')",
+            "i.",
+        )?;
+        let indexed_fulltext_items = query_count(
+            "SELECT COUNT(DISTINCT i.item_key) FROM items i \
+             WHERE i.item_type NOT IN ('attachment', 'note', 'annotation') \
+               AND (i.status = 'complete' OR i.indexed_chars > 0 \
+                    OR EXISTS (SELECT 1 FROM fulltext f WHERE f.parent_item_key = i.item_key))",
+            "i.",
+        )?;
+        let partial_stub_items = query_count(
+            "SELECT COUNT(*) FROM items i \
+             WHERE i.status = 'partial' AND i.item_type NOT IN ('attachment', 'note', 'annotation')",
+            "i.",
+        )?;
+        let total_chunks = query_count(
+            "SELECT COUNT(*) FROM chunks c JOIN items i ON i.item_key = c.item_key WHERE 1=1",
+            "i.",
+        )?;
+        let collection_count = query_count("SELECT COUNT(*) FROM collections c WHERE 1=1", "c.")?;
+
+        let mut type_vals = Vec::new();
+        let type_lib_sql = push_lib_filter(lib, "i.", &mut type_vals);
+        let type_sql = format!(
+            "SELECT i.item_type, COUNT(*) AS cnt FROM items i \
+             WHERE i.item_type NOT IN ('attachment', 'note', 'annotation'){type_lib_sql} \
+             GROUP BY i.item_type ORDER BY cnt DESC, i.item_type ASC"
+        );
+        let mut type_stmt = conn.prepare(&type_sql)?;
+        let type_rows = type_stmt.query_map(params_from_iter(type_vals), |r| {
+            Ok(ItemTypeCount {
+                item_type: r.get(0)?,
+                count: r.get::<_, i64>(1)? as u64,
+            })
+        })?;
+        let mut item_types = Vec::new();
+        for row in type_rows {
+            item_types.push(row?);
+        }
+
+        let sync = if lib.is_empty() {
+            conn.query_row(
+                "SELECT COALESCE(MAX(last_version), 0), MAX(server_id) FROM sync_state",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT last_version, server_id FROM sync_state WHERE library_id = ?1",
+                params![lib],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+        };
+        let (library_version, server_id) = sync.unwrap_or((0, None));
+
+        Ok(LibraryDetailedStatus {
+            total_items,
+            indexed_fulltext_items,
+            partial_stub_items,
+            total_chunks,
+            collection_count,
+            library_version,
+            server_id,
+            item_types,
         })
     }
 }
@@ -1669,6 +2133,36 @@ fn row_to_chunk(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRecord> {
         deep_link: r.get(8)?,
         token_count: r.get::<_, i64>(9)? as u32,
     })
+}
+
+fn row_to_mcp_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpTaskRecord> {
+    Ok(McpTaskRecord {
+        task_id: r.get(0)?,
+        status: r.get(1)?,
+        status_message: r.get(2)?,
+        tool_name: r.get(3)?,
+        request_json: r.get(4)?,
+        result_json: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        ttl_ms: r.get(8)?,
+        poll_interval_ms: r.get(9)?,
+    })
+}
+
+fn push_lib_filter(library_id: &str, alias: &str, vals: &mut Vec<SqlValue>) -> String {
+    let trimmed = library_id.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        vals.push(SqlValue::Text(trimmed.to_string()));
+        format!(" AND {alias}library_id = ?")
+    }
+}
+
+fn is_import_collection_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("primo_ris_export") || lower.starts_with("exported items")
 }
 
 fn escape_like(s: &str) -> String {
@@ -1870,5 +2364,132 @@ mod tests {
         };
         db.upsert_mcp_task(&task).unwrap();
         assert_eq!(db.get_mcp_task("t-1").unwrap().unwrap().status, "working");
+    }
+
+    #[test]
+    fn additive_lookup_browser_notes_and_task_helpers_work() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_collection(&CollectionRecord {
+            collection_key: "C1".to_string(),
+            library_id: "1".to_string(),
+            name: "Governance Core".to_string(),
+            parent_key: None,
+            version: 1,
+            raw_json: "{}".to_string(),
+        })
+        .unwrap();
+        db.upsert_collection(&CollectionRecord {
+            collection_key: "C2".to_string(),
+            library_id: "1".to_string(),
+            name: "Primo_RIS_Export_2025".to_string(),
+            parent_key: None,
+            version: 1,
+            raw_json: "{}".to_string(),
+        })
+        .unwrap();
+        db.upsert_collection(&CollectionRecord {
+            collection_key: "C3".to_string(),
+            library_id: "1".to_string(),
+            name: "Exported Items - Today".to_string(),
+            parent_key: Some("C1".to_string()),
+            version: 1,
+            raw_json: "{}".to_string(),
+        })
+        .unwrap();
+
+        let mut item = sample_item("IT10", "Main Paper", "Author, Ada", "ada2025main");
+        item.doi = Some("https://doi.org/10.5555/Example".to_string());
+        item.collections = vec!["C1".to_string()];
+        db.upsert_item(&item).unwrap();
+
+        let mut att = sample_item("ATT10", "paper.pdf", "", "zot:ATT10");
+        att.item_type = "attachment".to_string();
+        att.parent_item_key = Some("IT10".to_string());
+        db.upsert_item(&att).unwrap();
+
+        db.upsert_note(&NoteRecord {
+            note_key: "N10".to_string(),
+            parent_item_key: "IT10".to_string(),
+            library_id: "1".to_string(),
+            content_hash: sha256_hex("Note body"),
+            body_text: "Note body".to_string(),
+            version: 2,
+        })
+        .unwrap();
+        db.upsert_annotation(&AnnotationRecord {
+            annotation_key: "ANN10".to_string(),
+            parent_item_key: "ATT10".to_string(),
+            attachment_key: Some("ATT10".to_string()),
+            library_id: "1".to_string(),
+            annotation_type: "highlight".to_string(),
+            text: "Quoted span".to_string(),
+            comment: "Key insight".to_string(),
+            page_label: Some("4".to_string()),
+            color: Some("#ffff00".to_string()),
+            version: 3,
+            raw_json: "{}".to_string(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.find_item_by_identifier("1", None, Some("10.5555/example"), None)
+                .unwrap()
+                .unwrap()
+                .item_key,
+            "IT10"
+        );
+        assert_eq!(
+            db.find_item_by_identifier("1", None, None, Some("ada2025main"))
+                .unwrap()
+                .unwrap()
+                .item_key,
+            "IT10"
+        );
+        assert!(db.is_citation_key_taken("1", "ada2025main").unwrap());
+        assert!(!db.is_citation_key_taken("1", "missing2025").unwrap());
+
+        let atts = db.get_child_attachments("1", "IT10").unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].item_key, "ATT10");
+
+        let na = db.get_item_notes_and_annotations("1", "IT10").unwrap();
+        assert_eq!(na.notes.len(), 1);
+        assert_eq!(na.annotations.len(), 1);
+        assert_eq!(
+            db.get_item_collection_names("1", "IT10").unwrap(),
+            vec!["Governance Core".to_string()]
+        );
+
+        let cols_filtered = db
+            .list_collections_browser("1", None, None, true, true)
+            .unwrap();
+        assert_eq!(cols_filtered.len(), 1);
+        assert_eq!(cols_filtered[0].collection_key, "C1");
+        assert_eq!(cols_filtered[0].item_count, Some(1));
+
+        let cols_all = db
+            .list_collections_browser("1", None, None, false, false)
+            .unwrap();
+        assert_eq!(cols_all.len(), 3);
+        assert_eq!(cols_all[0].item_count, None);
+
+        for idx in 1..=2 {
+            db.upsert_mcp_task(&McpTaskRecord {
+                task_id: format!("t-{idx}"),
+                status: "working".to_string(),
+                status_message: None,
+                tool_name: "library_status".to_string(),
+                request_json: "{}".to_string(),
+                result_json: None,
+                created_at: format!("2026-01-0{idx}T00:00:00Z"),
+                updated_at: format!("2026-01-0{idx}T00:00:00Z"),
+                ttl_ms: Some(60_000),
+                poll_interval_ms: Some(3_000),
+            })
+            .unwrap();
+        }
+        let listed = db.list_mcp_tasks(10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].task_id, "t-2");
     }
 }

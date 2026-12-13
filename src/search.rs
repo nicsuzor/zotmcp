@@ -35,6 +35,7 @@ pub struct SearchRequest {
     pub citation_key: Option<String>,
     pub citation_keys: Option<Vec<String>>,
     pub collection_key: Option<String>,
+    pub recursive_collections: Option<bool>,
     pub tags: Option<Vec<String>>,
     pub item_type: Option<String>,
     pub year_from: Option<i32>,
@@ -45,9 +46,13 @@ pub struct SearchRequest {
     pub title: Option<String>,
     /// Optional seed item key for Arm C centroid vector similarity.
     pub similar_to_key: Option<String>,
+    /// Retrieval mode: `"hybrid"` (default), `"semantic"`, `"lexical"`, `"metadata"`, `"rrf"`, or `"tm2c2"`.
+    pub mode: Option<String>,
     #[serde(default)]
     pub fusion: FusionMode,
+    pub include_snippets: Option<bool>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
     pub rerank: Option<bool>,
 }
 
@@ -89,23 +94,56 @@ pub async fn search_library(
     req: &SearchRequest,
     cx: &Context,
 ) -> Result<SearchResponse> {
-    let limit = req.limit.unwrap_or(10).clamp(1, 100);
-    let overfetch = (limit * 4).max(20);
+    let limit = req.limit.unwrap_or(15).clamp(1, 100);
+    let offset = req.offset.unwrap_or(0);
+    let overfetch = ((limit + offset) * 4).max(20);
+    let mode_norm = req
+        .mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "hybrid".to_string());
+    let fusion = match mode_norm.as_str() {
+        "tm2c2" => FusionMode::Tm2c2 { alpha: 0.5 },
+        "rrf" => FusionMode::Rrf { k: 60.0 },
+        _ => req.fusion,
+    };
+    let run_fts = !matches!(mode_norm.as_str(), "semantic" | "vector" | "metadata");
+    let run_vec = !matches!(mode_norm.as_str(), "lexical" | "fts" | "fts5" | "metadata");
+    let include_snippets = req.include_snippets.unwrap_or(true);
+
+    let query_text = req
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     // Arm A: SQL predicate filtering (author and title filters stay strictly inside Arm A,
     // never overwriting or clobbering `req.query`).
+    let metadata_fallback_title = if mode_norm == "metadata"
+        && req.title.is_none()
+        && req.author.is_none()
+        && req.doi.is_none()
+        && req.citation_key.is_none()
+    {
+        query_text.clone()
+    } else {
+        req.title.clone()
+    };
+
     let sql_filter = ItemSqlFilter {
         library_id: req.library_id.clone(),
         doi: req.doi.clone(),
         citation_key: req.citation_key.clone(),
         citation_keys: req.citation_keys.clone(),
         collection_key: req.collection_key.clone(),
+        recursive_collections: req.recursive_collections,
         tags: req.tags.clone(),
         item_type: req.item_type.clone(),
         year_from: req.year_from,
         year_to: req.year_to,
         author: req.author.clone(),
-        title: req.title.clone(),
+        title: metadata_fallback_title,
         exclude_attachments_and_notes: true,
     };
 
@@ -118,7 +156,7 @@ pub async fn search_library(
                 total_matched: 0,
                 reranker_degraded: false,
                 embedder_degraded: false,
-                fusion: req.fusion,
+                fusion,
             });
         }
         Some(matched.into_iter().collect())
@@ -126,41 +164,47 @@ pub async fn search_library(
         None
     };
 
-    let query_text = req
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    // Filter-only path when neither text query nor `similar_to_key` is present.
-    if query_text.is_none() && req.similar_to_key.is_none() {
-        let keys = db.filter_items_sql(&sql_filter, limit)?;
-        let items = db.get_items_by_keys(&keys)?;
+    // Filter-only path when neither text query nor `similar_to_key` is present (or mode == "metadata").
+    if mode_norm == "metadata" || (query_text.is_none() && req.similar_to_key.is_none()) {
+        let all_keys = db.filter_items_sql(&sql_filter, (limit + offset).max(10_000))?;
+        let total = all_keys.len();
+        let page_keys: Vec<String> = all_keys.into_iter().skip(offset).take(limit).collect();
+        let items = db.get_items_by_keys(&page_keys)?;
         let hits: Vec<SearchHit> = items
             .into_iter()
-            .map(|item| hit_from_item(item, 1.0, vec!["sql".to_string()], None))
+            .map(|item| {
+                let mut h = hit_from_item(item, 1.0, vec!["sql".to_string()], None);
+                if !include_snippets {
+                    h.snippet = None;
+                }
+                h
+            })
             .collect();
-        let total = hits.len();
         return Ok(SearchResponse {
             hits,
             total_matched: total,
             reranker_degraded: false,
             embedder_degraded: false,
-            fusion: req.fusion,
+            fusion,
         });
     }
 
     // Arm B: FTS5 weighted bm25() with 4x over-fetch
-    let fts_hits = if let Some(q) = &query_text {
-        db.search_fts(q, overfetch, allowed_items.as_ref())?
+    let fts_hits = if run_fts {
+        if let Some(q) = &query_text {
+            db.search_fts(q, overfetch, allowed_items.as_ref())?
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
 
     // Arm C: SQ8 vector similarity (via `similar_to_key` centroid or `embed_query`) with 4x over-fetch
     let mut embedder_degraded = false;
-    let query_vec: Option<Vec<f32>> = if let Some(seed_key) = req
+    let query_vec: Option<Vec<f32>> = if !run_vec {
+        None
+    } else if let Some(seed_key) = req
         .similar_to_key
         .as_deref()
         .map(str::trim)
@@ -255,14 +299,14 @@ pub async fn search_library(
     }
 
     // Fuse Arm B + Arm C candidates
-    let mut fused = fuse_candidates(&fts_hits, &vec_item_scores, req.fusion);
+    let mut fused = fuse_candidates(&fts_hits, &vec_item_scores, fusion);
     if fused.is_empty() {
         return Ok(SearchResponse {
             hits: Vec::new(),
             total_matched: 0,
             reranker_degraded: false,
             embedder_degraded,
-            fusion: req.fusion,
+            fusion,
         });
     }
 
@@ -293,7 +337,11 @@ pub async fn search_library(
             arms.push("sql".to_string());
         }
         let chunk = best_chunk_by_item.get(&cand.item_key);
-        hits.push(hit_from_item(item.clone(), cand.score, arms, chunk));
+        let mut hit = hit_from_item(item.clone(), cand.score, arms, chunk);
+        if !include_snippets {
+            hit.snippet = None;
+        }
+        hits.push(hit);
     }
 
     // Optional Reranker pass with graceful fallback
@@ -307,7 +355,7 @@ pub async fn search_library(
                     format!("{} | {} | {}", h.title, h.creators, snip)
                 })
                 .collect();
-            match rr.rerank(q, &docs, limit, cx).await {
+            match rr.rerank(q, &docs, limit + offset, cx).await {
                 Ok(reranked) if !reranked.is_empty() => {
                     let mut reordered = Vec::with_capacity(reranked.len());
                     let mut seen = HashSet::new();
@@ -320,7 +368,7 @@ pub async fn search_library(
                         }
                     }
                     for (idx, h) in hits.iter().enumerate() {
-                        if reordered.len() >= limit {
+                        if reordered.len() >= limit + offset {
                             break;
                         }
                         if seen.insert(idx) {
@@ -339,14 +387,14 @@ pub async fn search_library(
     }
 
     let total_matched = hits.len();
-    hits.truncate(limit);
+    hits = hits.into_iter().skip(offset).take(limit).collect();
 
     Ok(SearchResponse {
         hits,
         total_matched,
         reranker_degraded,
         embedder_degraded,
-        fusion: req.fusion,
+        fusion,
     })
 }
 

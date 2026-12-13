@@ -356,6 +356,57 @@ impl ZoteroClient {
         })
     }
 
+    /// Fetch a single Zotero item with `include=data,bib` and optional CSL `style` (`None` on 404).
+    pub async fn get_item_with_bib(
+        &self,
+        item_key: &str,
+        style: Option<&str>,
+        cx: &Context,
+    ) -> Result<Option<Value>> {
+        let key = item_key.trim();
+        if key.is_empty() {
+            return Err(ZotError::InvalidInput(
+                "item_key cannot be empty".to_string(),
+            ));
+        }
+        let mut url = Url::parse(&format!("{}/items/{}", self.base_api_url()?, key))
+            .map_err(|e| ZotError::InvalidInput(format!("invalid url: {e}")))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("include", "data,bib");
+            if let Some(st) = style.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("style", st);
+            }
+        }
+        let url_str = url.to_string();
+        let headers = self.build_headers(None, None)?;
+        let resp = self
+            .send_with_backoff(
+                || {
+                    Ok(self
+                        .http
+                        .request(Method::GET, &url_str)?
+                        .headers(headers.clone())
+                        .build()?)
+                },
+                cx,
+            )
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ZotError::Upstream {
+                status,
+                message: format!("GET /items/{key} failed: {body}"),
+            });
+        }
+        let val: Value = resp.json().await?;
+        Ok(Some(val))
+    }
+
     /// Fetch items belonging to a saved search (`GET /searches/<key>/items`).
     pub async fn list_saved_search_items(
         &self,
