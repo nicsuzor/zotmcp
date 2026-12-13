@@ -1,45 +1,33 @@
-# Git
+# Git metadata
 .git
 .gitignore
 .gitmodules
 
-# Python
-__pycache__
-*.py[cod]
-*$py.class
-*.egg-info
-.pytest_cache
-.coverage
+# Rust build artifacts (compiled in builder stage)
+target/
 
-# Virtual environments
-.venv
-venv
-ENV
-env
+# Local SQLite & vector storage
+*.db
+*.db-wal
+*.db-shm
+*.sq8
 
-# IDE
-.vscode
-.idea
+# Environment & secrets
+.env
+.env.*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
 *.swp
 *.swo
 
-# Documentation (included separately)
-NOTES.md
-DOCKER.md
-examples/README.md
-
-# Build artifacts
-dist
-build
-*.tar.gz
-*.zip
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Scripts not needed in container
-scripts/package_for_distribution.sh
-
-# Not needed in image - ChromaDB will be downloaded separately or baked in
-# .cache/
+# CI & documentation
+.github/
+.agents/
+docs/
+README.md
+AGENTS.md
+GEMINI.md

@@ -1,0 +1,43 @@
+[package]
+name = "zotmcp"
+version = "2.0.0"
+edition = "2021"
+description = "MCP server for Zotero library search, full-text indexing, and OpenAlex discovery"
+license = "MIT"
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["http2"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+jsonschema = { version = "0.28", default-features = false }
+lopdf = "0.36"
+md-5 = "0.10"
+opentelemetry = "0.28"
+opentelemetry-http = { version = "0.28", default-features = false }
+opentelemetry-otlp = { version = "0.28", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls"] }
+opentelemetry_sdk = { version = "0.28", features = ["rt-tokio", "testing"] }
+quick-xml = "0.37"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+unicode-normalization = "0.1"
+url = "2"
+urlencoding = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
