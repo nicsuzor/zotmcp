@@ -379,6 +379,7 @@ async fn cloud_delta_sync_50_key_batches_tier1_vs_tier2_large_pdf_and_hybrid_sea
         db_path: db_path.clone(),
         vectors_path: vec_path.clone(),
         allow_delete: false,
+        sync_writeback_fulltext: true,
     };
 
     let db = Database::open(&db_path).unwrap();
@@ -700,6 +701,7 @@ async fn websocket_topic_updated_triggers_push_sync_and_write_through_visibility
         db_path: PathBuf::from(":memory:"),
         vectors_path: PathBuf::from(":memory:"),
         allow_delete: false,
+        sync_writeback_fulltext: false,
     };
 
     let db = Database::open_in_memory().unwrap();
@@ -912,6 +914,7 @@ async fn zotero_10_local_api_headers_and_server_id_cursor_reset() {
         db_path: PathBuf::from(":memory:"),
         vectors_path: PathBuf::from(":memory:"),
         allow_delete: false,
+        sync_writeback_fulltext: false,
     };
 
     let db = Database::open_in_memory().unwrap();

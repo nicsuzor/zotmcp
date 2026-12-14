@@ -597,6 +597,18 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_collection_version(&self, collection_key: &str) -> Result<Option<u64>> {
+        let conn = self.lock()?;
+        let ver = conn
+            .query_row(
+                "SELECT version FROM collections WHERE collection_key = ?1",
+                params![collection_key],
+                |r| r.get::<_, i64>(0).map(|v| v as u64),
+            )
+            .optional()?;
+        Ok(ver)
+    }
+
     pub fn upsert_collection(&self, col: &CollectionRecord) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -683,7 +695,10 @@ impl Database {
                 url = excluded.url,
                 extra = excluded.extra,
                 bib_csl = COALESCE(excluded.bib_csl, items.bib_csl),
-                status = excluded.status,
+                status = CASE
+                    WHEN items.status = 'complete' THEN 'complete'
+                    ELSE excluded.status
+                END,
                 indexed_pages = MAX(items.indexed_pages, excluded.indexed_pages),
                 total_pages = MAX(items.total_pages, excluded.total_pages),
                 indexed_chars = MAX(items.indexed_chars, excluded.indexed_chars),
@@ -756,6 +771,42 @@ impl Database {
     pub fn get_item(&self, item_key: &str) -> Result<Option<ItemRecord>> {
         let conn = self.lock()?;
         get_item_with_conn(&conn, item_key)
+    }
+
+    pub fn get_item_version_and_status(&self, item_key: &str) -> Result<Option<(u64, String)>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT version, status FROM items WHERE item_key = ?1",
+                params![item_key],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_note_version(&self, note_key: &str) -> Result<Option<u64>> {
+        let conn = self.lock()?;
+        let ver = conn
+            .query_row(
+                "SELECT version FROM notes WHERE note_key = ?1",
+                params![note_key],
+                |r| r.get::<_, i64>(0).map(|v| v as u64),
+            )
+            .optional()?;
+        Ok(ver)
+    }
+
+    pub fn get_annotation_version(&self, annotation_key: &str) -> Result<Option<u64>> {
+        let conn = self.lock()?;
+        let ver = conn
+            .query_row(
+                "SELECT version FROM annotations WHERE annotation_key = ?1",
+                params![annotation_key],
+                |r| r.get::<_, i64>(0).map(|v| v as u64),
+            )
+            .optional()?;
+        Ok(ver)
     }
 
     pub fn update_item_status_and_counts(
@@ -1096,6 +1147,23 @@ impl Database {
             "#,
         )?;
         let rows = stmt.query_map(params![item_key], row_to_chunk)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_attachment_chunk_ids(
+        &self,
+        item_key: &str,
+        attachment_key: &str,
+    ) -> Result<Vec<i64>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM chunks WHERE item_key = ?1 AND attachment_key = ?2 ORDER BY chunk_index",
+        )?;
+        let rows = stmt.query_map(params![item_key, attachment_key], |r| r.get::<_, i64>(0))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);

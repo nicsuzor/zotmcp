@@ -149,6 +149,7 @@ fn make_profile(name: &str, mode: ZoteroMode, lib_id: &str, mock_base: &str) -> 
         db_path: PathBuf::from(":memory:"),
         vectors_path: PathBuf::from(":memory:"),
         allow_delete: false,
+        sync_writeback_fulltext: false,
     }
 }
 
@@ -1273,7 +1274,7 @@ async fn mcp_read_fulltext_hydrates_truncated_pdf_on_demand_and_attach_pdf_local
         })
         .unwrap();
 
-    // read_fulltext via handle_jsonrpc_message hydrates all 3 pages + PUT /fulltext + FTS5!
+    // read_fulltext via handle_jsonrpc_message hydrates all 3 pages locally + FTS5 with 0 PUT /fulltext
     let read_resp = handle_jsonrpc_message(
         &state,
         &json!({
@@ -1298,8 +1299,7 @@ async fn mcp_read_fulltext_hydrates_truncated_pdf_on_demand_and_attach_pdf_local
         .as_str()
         .unwrap()
         .contains("doctrinal conclusion"));
-    assert_eq!(put_calls.lock().unwrap().len(), 1);
-    assert_eq!(put_calls.lock().unwrap()[0].1["indexedPages"], 3);
+    assert_eq!(put_calls.lock().unwrap().len(), 0);
     assert!(allowed_req_seen.load(Ordering::SeqCst));
 
     // Verify immediate FTS5 write-through via search_library
@@ -1354,6 +1354,8 @@ async fn mcp_read_fulltext_hydrates_truncated_pdf_on_demand_and_attach_pdf_local
         .as_str()
         .unwrap()
         .to_string();
+    assert_eq!(put_calls.lock().unwrap().len(), 1);
+    assert_eq!(put_calls.lock().unwrap()[0].0, created_att_key);
 
     let att2 = handle_jsonrpc_message(
         &state,
@@ -1641,4 +1643,214 @@ async fn mcp_query_openalex_all_actions_filters_sort_offset_biblio_and_budget() 
         .get("filter")
         .unwrap()
         .contains("publication_year:>2019"));
+}
+
+#[tokio::test]
+async fn mcp_read_fulltext_hydration_is_get_only_when_writeback_unset_or_false() {
+    use axum::http::Method;
+    use axum::middleware::{self, Next};
+
+    let hydrated_pdf = Arc::new(build_pdf_with_pages(&[
+        "Read fulltext page one preamble.",
+        "Read fulltext page two analysis.",
+        "Read fulltext page three conclusion token.",
+    ]));
+    let non_get_requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let non_get_mw = non_get_requests.clone();
+    let pdf_srv = hydrated_pdf.clone();
+
+    let app = Router::new()
+        .route(
+            "/zotero/groups/666/items/{key}/fulltext",
+            get(|AxPath(key): AxPath<String>| async move {
+                if key == "ATT_PART" {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "content": "Truncated page one",
+                            "indexedPages": 1,
+                            "totalPages": 3
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, "not indexed").into_response()
+                }
+            })
+            .put(|| async { ([("Last-Modified-Version", "22")], StatusCode::NO_CONTENT) }),
+        )
+        .route(
+            "/zotero/groups/666/items/{key}/file",
+            get(move || {
+                let bytes = pdf_srv.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/pdf")],
+                        bytes.as_ref().clone(),
+                    )
+                }
+            }),
+        )
+        .layer(middleware::from_fn(
+            move |req: axum::extract::Request, next: Next| {
+                let log = non_get_mw.clone();
+                async move {
+                    if req.method() != Method::GET {
+                        log.lock()
+                            .unwrap()
+                            .push((req.method().to_string(), req.uri().path().to_string()));
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+
+    let mock_base = spawn_router(app).await;
+
+    for explicit_false in [None, Some("false")] {
+        non_get_requests.lock().unwrap().clear();
+
+        let mut env = HashMap::new();
+        env.insert("ZOTMCP_MODE".to_string(), "cloud".to_string());
+        env.insert("ZOTERO_LIBRARY_TYPE".to_string(), "group".to_string());
+        env.insert("ZOTERO_LIBRARY_ID".to_string(), "666".to_string());
+        env.insert("ZOTERO_API_KEY".to_string(), "zot-secret".to_string());
+        env.insert("ZOTERO_API_BASE".to_string(), format!("{mock_base}/zotero"));
+        env.insert(
+            "ZOTERO_STREAM_URL".to_string(),
+            "ws://127.0.0.1:9".to_string(),
+        );
+        env.insert(
+            "ZOTERO_LOCAL_URL".to_string(),
+            format!("{mock_base}/zotero"),
+        );
+        env.insert("ZOTMCP_DB_PATH".to_string(), ":memory:".to_string());
+        env.insert("ZOTMCP_VECTORS_PATH".to_string(), ":memory:".to_string());
+        if let Some(val) = explicit_false {
+            env.insert(
+                "ZOTMCP_SYNC_WRITEBACK_FULLTEXT".to_string(),
+                val.to_string(),
+            );
+        }
+
+        let cfg = AppConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let profile = cfg.profile(None).unwrap().clone();
+        let state = AppState::for_tests(
+            cfg,
+            profile,
+            Database::open_in_memory().unwrap(),
+            Arc::new(RwLock::new(VectorStore::in_memory(16).unwrap())),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            TelemetryRuntime::for_tests(InMemorySpanExporter::default(), None),
+        );
+
+        for (par_k, att_k, partial) in [
+            ("PAR_404", "ATT_404", false),
+            ("PAR_PART", "ATT_PART", true),
+        ] {
+            state
+                .db
+                .upsert_item(&ItemRecord {
+                    item_key: par_k.to_string(),
+                    library_id: "666".to_string(),
+                    parent_item_key: None,
+                    item_type: "journalArticle".to_string(),
+                    title: format!("Hydration {par_k}"),
+                    creators: "Turing, Alan".to_string(),
+                    year: Some(2025),
+                    date_raw: Some("2025".to_string()),
+                    doi: None,
+                    citation_key: format!("turing_{par_k}"),
+                    abstract_text: String::new(),
+                    url: None,
+                    extra: None,
+                    bib_csl: None,
+                    status: "partial".to_string(),
+                    indexed_pages: if partial { 1 } else { 0 },
+                    total_pages: if partial { 3 } else { 0 },
+                    indexed_chars: if partial { 18 } else { 0 },
+                    version: 1,
+                    raw_json: "{}".to_string(),
+                    tags: Vec::new(),
+                    collections: Vec::new(),
+                })
+                .unwrap();
+            state
+                .db
+                .upsert_item(&ItemRecord {
+                    item_key: att_k.to_string(),
+                    library_id: "666".to_string(),
+                    parent_item_key: Some(par_k.to_string()),
+                    item_type: "attachment".to_string(),
+                    title: "paper.pdf".to_string(),
+                    creators: String::new(),
+                    year: None,
+                    date_raw: None,
+                    doi: None,
+                    citation_key: format!("zot:{att_k}"),
+                    abstract_text: String::new(),
+                    url: None,
+                    extra: None,
+                    bib_csl: None,
+                    status: "partial".to_string(),
+                    indexed_pages: if partial { 1 } else { 0 },
+                    total_pages: if partial { 3 } else { 0 },
+                    indexed_chars: if partial { 18 } else { 0 },
+                    version: 1,
+                    raw_json: json!({
+                        "data": {"contentType": "application/pdf", "filename": "paper.pdf"}
+                    })
+                    .to_string(),
+                    tags: Vec::new(),
+                    collections: Vec::new(),
+                })
+                .unwrap();
+            if partial {
+                state
+                    .db
+                    .upsert_fulltext(&FulltextRecord {
+                        attachment_key: att_k.to_string(),
+                        parent_item_key: Some(par_k.to_string()),
+                        library_id: "666".to_string(),
+                        pages: vec![(1, "Truncated page one".to_string())],
+                        indexed_pages: 1,
+                        total_pages: 3,
+                        indexed_chars: 18,
+                        source: "zotero".to_string(),
+                        version: 1,
+                    })
+                    .unwrap();
+            }
+
+            let resp = handle_jsonrpc_message(
+                &state,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "read_fulltext",
+                        "arguments": { "item_key": par_k }
+                    }
+                }),
+                &HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "read_fulltext: {resp}");
+            let rsc = &resp["result"]["structuredContent"];
+            assert_eq!(rsc["indexed_pages"], 3);
+            assert_eq!(rsc["total_pages"], 3);
+            assert_eq!(rsc["source"], "lopdf");
+            assert!(rsc["text"].as_str().unwrap().contains("conclusion token"));
+        }
+
+        assert_eq!(
+            non_get_requests.lock().unwrap().as_slice(),
+            &[],
+            "read_fulltext must issue zero PUT/POST/PATCH/DELETE requests when ZOTMCP_SYNC_WRITEBACK_FULLTEXT is {explicit_false:?}"
+        );
+    }
 }

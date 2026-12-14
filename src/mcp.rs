@@ -279,7 +279,6 @@ pub async fn handle_jsonrpc_with_service<H: HeaderLookup>(
                 "protocolVersion": PROTOCOL_VERSION,
                 "serverInfo": server_info_json(),
                 "capabilities": server_capabilities_json(),
-                "instructions": Value::Null,
                 "tools": Value::Array(service.catalog.definitions_slice().to_vec()),
                 "prompts": [],
                 "ttlMs": DISCOVERY_TTL_MS,
@@ -302,7 +301,6 @@ pub async fn handle_jsonrpc_with_service<H: HeaderLookup>(
                     "protocolVersion": negotiated,
                     "capabilities": server_capabilities_json(),
                     "serverInfo": server_info_json(),
-                    "instructions": Value::Null,
                 }),
             )
         }
@@ -1168,6 +1166,7 @@ mod tests {
             db_path: PathBuf::from(":memory:"),
             vectors_path: PathBuf::from(":memory:"),
             allow_delete: false,
+            sync_writeback_fulltext: false,
         };
         profiles.insert("default".to_string(), profile.clone());
         let base_cfg = AppConfig::from_lookup(|_| None).unwrap();
@@ -1191,6 +1190,68 @@ mod tests {
         )
     }
 
+    fn assert_instructions_omitted_or_non_empty(result: &Value, context: &str) {
+        let obj = result
+            .as_object()
+            .unwrap_or_else(|| panic!("{context}: result must be a JSON object"));
+        assert_ne!(
+            obj.get("instructions"),
+            Some(&Value::Null),
+            "{context}: instructions must never be null"
+        );
+        match obj.get("instructions") {
+            None => {}
+            Some(Value::String(s)) if !s.is_empty() => {}
+            Some(other) => {
+                panic!("{context}: instructions must be absent or a non-empty string, got {other}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_and_discover_never_emit_null_instructions() {
+        let exporter = InMemorySpanExporter::default();
+        let state = test_state(exporter);
+        let headers = HeaderMap::new();
+
+        let disc = handle_jsonrpc_message(
+            &state,
+            &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+            &headers,
+        )
+        .await
+        .unwrap();
+        assert_instructions_omitted_or_non_empty(&disc["result"], "server/discover");
+
+        for (idx, ver) in SUPPORTED_PROTOCOL_VERSIONS.iter().enumerate() {
+            let init = handle_jsonrpc_message(
+                &state,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10 + idx,
+                    "method": "initialize",
+                    "params": { "protocolVersion": ver }
+                }),
+                &headers,
+            )
+            .await
+            .unwrap();
+            assert_instructions_omitted_or_non_empty(
+                &init["result"],
+                &format!("initialize ({ver})"),
+            );
+        }
+
+        let init_default = handle_jsonrpc_message(
+            &state,
+            &json!({"jsonrpc":"2.0","id":99,"method":"initialize","params":{}}),
+            &headers,
+        )
+        .await
+        .unwrap();
+        assert_instructions_omitted_or_non_empty(&init_default["result"], "initialize (default)");
+    }
+
     #[tokio::test]
     async fn handles_discover_initialize_tools_list_and_library_status() {
         let exporter = InMemorySpanExporter::default();
@@ -1207,7 +1268,7 @@ mod tests {
         assert_eq!(disc["result"]["resultType"], "complete");
         assert_eq!(disc["result"]["protocolVersion"], "2026-07-28");
         assert_eq!(disc["result"]["serverInfo"]["name"], "zotmcp");
-        assert_eq!(disc["result"]["instructions"], Value::Null);
+        assert_instructions_omitted_or_non_empty(&disc["result"], "server/discover");
         assert_eq!(disc["result"]["ttlMs"], 300_000);
         assert_eq!(disc["result"]["cacheScope"], "public");
 
@@ -1219,7 +1280,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
-        assert_eq!(init["result"]["instructions"], Value::Null);
+        assert_instructions_omitted_or_non_empty(&init["result"], "initialize");
 
         let notif = handle_jsonrpc_message(
             &state,

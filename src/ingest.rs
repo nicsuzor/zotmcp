@@ -4782,6 +4782,7 @@ mod tests {
             db_path: PathBuf::from("/tmp/ingest-test.db"),
             vectors_path: PathBuf::from("/tmp/ingest-test.sq8"),
             allow_delete: false,
+            sync_writeback_fulltext: false,
         }
     }
 
