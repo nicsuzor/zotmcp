@@ -1223,4 +1223,419 @@ mod tests {
         assert_eq!(par.citation_key, "doe2025stream");
         assert!(!vectors.read().unwrap().is_empty());
     }
+
+    struct CountingEmbedder {
+        inner: MockEmbedder,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for CountingEmbedder {
+        fn model_name(&self) -> &str {
+            self.inner.model_name()
+        }
+
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+
+        async fn embed_documents(&self, texts: &[String], cx: &Context) -> Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.embed_documents(texts, cx).await
+        }
+
+        async fn embed_query(&self, query: &str, cx: &Context) -> Result<Vec<f32>> {
+            self.inner.embed_query(query, cx).await
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_once_persists_pages_incrementally_and_skips_reembedding_on_retry() {
+        use axum::extract::{Path as AxPath, Query};
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::Mutex;
+
+        // Part (a): Page 1 (100 items, Total-Results: 101) persists before Page 2 fails (HTTP 400).
+        let dir_a = tempfile::Builder::new()
+            .prefix("zotmcp_sync_a_")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let db_path_a = dir_a.path().join("zotmcp.db");
+        let vectors_path_a = dir_a.path().join("vectors.sq8");
+
+        let app_a = Router::new()
+            .route(
+                "/groups/42/collections",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10"), ("Zotero-Server-ID", "s1")],
+                        axum::Json(json!([])),
+                    )
+                }),
+            )
+            .route(
+                "/groups/42/items",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    let start = params
+                        .get("start")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if start == 0 {
+                        let items: Vec<Value> = (0..100)
+                            .map(|i| {
+                                let key = format!("ITEM_{i:03}");
+                                json!({
+                                    "key": key,
+                                    "version": 10,
+                                    "data": {
+                                        "key": key,
+                                        "itemType": "journalArticle",
+                                        "title": format!("Item {i}")
+                                    }
+                                })
+                            })
+                            .collect();
+                        (
+                            StatusCode::OK,
+                            [
+                                ("Last-Modified-Version", "10"),
+                                ("Zotero-Server-ID", "s1"),
+                                ("Total-Results", "101"),
+                            ],
+                            axum::Json(Value::Array(items)),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::BAD_REQUEST, "bad page 2").into_response()
+                    }
+                }),
+            );
+
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_a, app_a).await.unwrap();
+        });
+
+        let profile_a = LibraryProfile {
+            name: "test-a".to_string(),
+            mode: ZoteroMode::Cloud,
+            library_type: LibraryType::Group,
+            library_id: "42".to_string(),
+            api_key: Some("tok".to_string()),
+            api_base: format!("http://{addr_a}"),
+            stream_url: "wss://127.0.0.1:0".to_string(),
+            local_url: format!("http://{addr_a}"),
+            db_path: db_path_a.clone(),
+            vectors_path: vectors_path_a.clone(),
+            allow_delete: false,
+        };
+        let db_a = Database::open(&db_path_a).unwrap();
+        let vectors_a = Arc::new(RwLock::new(
+            VectorStore::open_or_create(&vectors_path_a, 16).unwrap(),
+        ));
+        let embedder_a: Arc<dyn Embedder> = Arc::new(MockEmbedder::new(16));
+        let (queue_a, _worker_a) =
+            spawn_embedding_worker(db_a.clone(), vectors_a.clone(), Some(embedder_a));
+        let http_a = TracedHttpClient::new(None).unwrap();
+        let engine_a = SyncEngine::new(
+            ZoteroClient::new(profile_a, http_a),
+            db_a.clone(),
+            vectors_a,
+            queue_a,
+            None,
+        );
+
+        let res_a = engine_a.sync_once(&Context::new()).await;
+        assert!(res_a.is_err(), "expected page 2 HTTP 400 to fail sync_once");
+        assert!(
+            db_a.get_item("ITEM_000").unwrap().is_some(),
+            "expected page 1 items to persist before page 2 failure"
+        );
+        let last_ver_a = db_a
+            .get_sync_state("42")
+            .unwrap()
+            .map(|s| s.last_version)
+            .unwrap_or(0);
+        assert_eq!(last_ver_a, 0);
+
+        // Part (b): Sync 1 fails on /deleted (400) after P_DONE/ATT_DONE embed; Sync 2 retries
+        // from since_ver=0 without re-fetching or re-embedding ATT_DONE.
+        let dir_b = tempfile::Builder::new()
+            .prefix("zotmcp_sync_b_")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let db_path_b = dir_b.path().join("zotmcp.db");
+        let vectors_path_b = dir_b.path().join("vectors.sq8");
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let ft_calls: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let file_calls: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let phase_col = phase.clone();
+        let phase_items = phase.clone();
+        let phase_ft_list = phase.clone();
+        let phase_del = phase.clone();
+        let ft_calls_srv = ft_calls.clone();
+        let file_calls_srv = file_calls.clone();
+
+        let app_b = Router::new()
+            .route(
+                "/groups/42/collections",
+                get(move || {
+                    let p = phase_col.clone();
+                    async move {
+                        let ver = if p.load(Ordering::SeqCst) == 0 {
+                            "10"
+                        } else {
+                            "11"
+                        };
+                        (
+                            [("Last-Modified-Version", ver), ("Zotero-Server-ID", "s1")],
+                            axum::Json(json!([])),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/items",
+                get(move || {
+                    let p = phase_items.clone();
+                    async move {
+                        let done_pair = vec![
+                            json!({
+                                "key": "P_DONE",
+                                "version": 10,
+                                "data": {
+                                    "key": "P_DONE",
+                                    "itemType": "journalArticle",
+                                    "title": "Done Paper",
+                                    "creators": [{"lastName": "Ada", "firstName": "Lovelace"}],
+                                    "date": "2024"
+                                }
+                            }),
+                            json!({
+                                "key": "ATT_DONE",
+                                "version": 10,
+                                "data": {
+                                    "key": "ATT_DONE",
+                                    "parentItem": "P_DONE",
+                                    "itemType": "attachment",
+                                    "contentType": "application/pdf",
+                                    "filename": "done.pdf"
+                                }
+                            }),
+                        ];
+                        if p.load(Ordering::SeqCst) == 0 {
+                            (
+                                [("Last-Modified-Version", "10"), ("Zotero-Server-ID", "s1")],
+                                axum::Json(Value::Array(done_pair)),
+                            )
+                        } else {
+                            let mut all = done_pair;
+                            all.push(json!({
+                                "key": "P_NEW",
+                                "version": 11,
+                                "data": {
+                                    "key": "P_NEW",
+                                    "itemType": "journalArticle",
+                                    "title": "New Paper",
+                                    "creators": [{"lastName": "Grace", "firstName": "Hopper"}],
+                                    "date": "2025"
+                                }
+                            }));
+                            all.push(json!({
+                                "key": "ATT_NEW",
+                                "version": 11,
+                                "data": {
+                                    "key": "ATT_NEW",
+                                    "parentItem": "P_NEW",
+                                    "itemType": "attachment",
+                                    "contentType": "application/pdf",
+                                    "filename": "new.pdf"
+                                }
+                            }));
+                            (
+                                [("Last-Modified-Version", "11"), ("Zotero-Server-ID", "s1")],
+                                axum::Json(Value::Array(all)),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/fulltext",
+                get(move || {
+                    let p = phase_ft_list.clone();
+                    async move {
+                        if p.load(Ordering::SeqCst) == 0 {
+                            (
+                                [("Last-Modified-Version", "10")],
+                                axum::Json(json!({"ATT_DONE": 10})),
+                            )
+                        } else {
+                            (
+                                [("Last-Modified-Version", "11")],
+                                axum::Json(json!({"ATT_DONE": 10, "ATT_NEW": 11})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/items/{key}/fulltext",
+                get(move |AxPath(key): AxPath<String>| {
+                    let calls = ft_calls_srv.clone();
+                    async move {
+                        *calls.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+                        let content = match key.as_str() {
+                            "ATT_DONE" => {
+                                "Done paper extracted page one content.\x0cDone paper page two."
+                            }
+                            _ => "New paper extracted page one content.",
+                        };
+                        axum::Json(json!({
+                            "content": content,
+                            "indexedPages": 1,
+                            "totalPages": 1
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/items/{key}/file",
+                get(move |AxPath(key): AxPath<String>| {
+                    let calls = file_calls_srv.clone();
+                    async move {
+                        *calls.lock().unwrap().entry(key).or_insert(0) += 1;
+                        (StatusCode::NOT_FOUND, "not used for tier1")
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/deleted",
+                get(move || {
+                    let p = phase_del.clone();
+                    async move {
+                        if p.load(Ordering::SeqCst) == 0 {
+                            (StatusCode::BAD_REQUEST, "forced deleted failure").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [("Last-Modified-Version", "11")],
+                                axum::Json(json!({"items": [], "collections": []})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_b, app_b).await.unwrap();
+        });
+
+        let profile_b = LibraryProfile {
+            name: "test-b".to_string(),
+            mode: ZoteroMode::Cloud,
+            library_type: LibraryType::Group,
+            library_id: "42".to_string(),
+            api_key: Some("tok".to_string()),
+            api_base: format!("http://{addr_b}"),
+            stream_url: "wss://127.0.0.1:0".to_string(),
+            local_url: format!("http://{addr_b}"),
+            db_path: db_path_b.clone(),
+            vectors_path: vectors_path_b.clone(),
+            allow_delete: false,
+        };
+        let db_b = Database::open(&db_path_b).unwrap();
+        let vectors_b = Arc::new(RwLock::new(
+            VectorStore::open_or_create(&vectors_path_b, 16).unwrap(),
+        ));
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let embedder_b: Arc<dyn Embedder> = Arc::new(CountingEmbedder {
+            inner: MockEmbedder::new(16),
+            calls: embed_calls.clone(),
+        });
+        let (queue_b, _worker_b) =
+            spawn_embedding_worker(db_b.clone(), vectors_b.clone(), Some(embedder_b));
+        let http_b = TracedHttpClient::new(None).unwrap();
+        let engine_b = SyncEngine::new(
+            ZoteroClient::new(profile_b, http_b),
+            db_b.clone(),
+            vectors_b,
+            queue_b,
+            None,
+        );
+
+        let res1 = engine_b.sync_once(&Context::new()).await;
+        assert!(res1.is_err(), "expected /deleted HTTP 400 to fail sync 1");
+        let ver_after_1 = db_b
+            .get_sync_state("42")
+            .unwrap()
+            .map(|s| s.last_version)
+            .unwrap_or(0);
+        assert_eq!(ver_after_1, 0);
+
+        for _ in 0..40 {
+            if db_b
+                .get_item("P_DONE")
+                .unwrap()
+                .is_some_and(|i| i.status == "complete")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(db_b.get_item("P_DONE").unwrap().unwrap().status, "complete");
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+
+        let ft_done_after_1 = *ft_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0);
+        let file_done_after_1 = *file_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0);
+        assert_eq!(ft_done_after_1, 1);
+        assert_eq!(file_done_after_1, 0);
+
+        // Sync 2: retry from since_ver = 0 with P_DONE/ATT_DONE unchanged and P_NEW/ATT_NEW added.
+        phase.store(1, Ordering::SeqCst);
+        let rep2 = engine_b.sync_once(&Context::new()).await.unwrap();
+        assert!(rep2.new_version >= 11);
+        assert_eq!(
+            db_b.get_item("P_DONE").unwrap().unwrap().status,
+            "complete",
+            "P_DONE should stay complete without reverting to partial on retry"
+        );
+
+        for _ in 0..40 {
+            if db_b
+                .get_item("P_NEW")
+                .unwrap()
+                .is_some_and(|i| i.status == "complete")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(db_b.get_sync_state("42").unwrap().unwrap().last_version >= 11);
+        assert_eq!(db_b.get_item("P_DONE").unwrap().unwrap().status, "complete");
+        assert_eq!(db_b.get_item("P_NEW").unwrap().unwrap().status, "complete");
+        assert_eq!(
+            *ft_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0),
+            ft_done_after_1,
+            "ATT_DONE should have 0 extra /fulltext fetches on retry"
+        );
+        assert_eq!(
+            *file_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0),
+            file_done_after_1,
+            "ATT_DONE should have 0 extra /file fetches on retry"
+        );
+        assert_eq!(
+            embed_calls.load(Ordering::SeqCst),
+            2,
+            "only ATT_NEW should be embedded on retry"
+        );
+    }
 }

@@ -1217,4 +1217,212 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn send_with_backoff_retries_500_502_504_before_success() {
+        use axum::response::IntoResponse;
+
+        let calls_500 = Arc::new(AtomicUsize::new(0));
+        let calls_502 = Arc::new(AtomicUsize::new(0));
+        let calls_504 = Arc::new(AtomicUsize::new(0));
+
+        let c500 = calls_500.clone();
+        let c502 = calls_502.clone();
+        let c504 = calls_504.clone();
+
+        let app = Router::new()
+            .route(
+                "/groups/123/items/K500",
+                get(move || {
+                    let c = c500.clone();
+                    async move {
+                        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "ise").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                axum::Json(
+                                    json!({"key": "K500", "version": 1, "data": {"key": "K500"}}),
+                                ),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/groups/123/items/K502",
+                get(move || {
+                    let c = c502.clone();
+                    async move {
+                        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::BAD_GATEWAY, "bad gw").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                axum::Json(
+                                    json!({"key": "K502", "version": 1, "data": {"key": "K502"}}),
+                                ),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/groups/123/items/K504",
+                get(move || {
+                    let c = c504.clone();
+                    async move {
+                        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::GATEWAY_TIMEOUT, "gw timeout").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                axum::Json(
+                                    json!({"key": "K504", "version": 1, "data": {"key": "K504"}}),
+                                ),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = TracedHttpClient::new(None).unwrap();
+        let client = ZoteroClient::new(
+            test_profile(ZoteroMode::Cloud, format!("http://{addr}"), false),
+            http,
+        );
+        let cx = Context::new();
+
+        let item_500 = client.get_item_with_bib("K500", None, &cx).await.unwrap();
+        assert!(item_500.is_some());
+        assert_eq!(calls_500.load(Ordering::SeqCst), 2);
+
+        let item_502 = client.get_item_with_bib("K502", None, &cx).await.unwrap();
+        assert!(item_502.is_some());
+        assert_eq!(calls_502.load(Ordering::SeqCst), 2);
+
+        let item_504 = client.get_item_with_bib("K504", None, &cx).await.unwrap();
+        assert!(item_504.is_some());
+        assert_eq!(calls_504.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn send_with_backoff_retries_five_consecutive_503_with_retry_after_zero() {
+        use axum::response::IntoResponse;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        let app = Router::new().route(
+            "/groups/123/items/K503",
+            get(move || {
+                let c = calls_srv.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n < 5 {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [("Retry-After", "0")],
+                            "unavailable",
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            axum::Json(
+                                json!({"key": "K503", "version": 1, "data": {"key": "K503"}}),
+                            ),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = TracedHttpClient::new(None).unwrap();
+        let client = ZoteroClient::new(
+            test_profile(ZoteroMode::Cloud, format!("http://{addr}"), false),
+            http,
+        );
+        let cx = Context::new();
+
+        let item = client.get_item_with_bib("K503", None, &cx).await.unwrap();
+        assert!(item.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn send_with_backoff_retries_transient_tcp_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    drop(stream);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(k) => {
+                                buf.extend_from_slice(&tmp[..k]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let body = r#"{"key":"K1","version":1,"data":{"key":"K1"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let http = TracedHttpClient::new(None).unwrap();
+        let client = ZoteroClient::new(
+            test_profile(ZoteroMode::Cloud, format!("http://{addr}"), false),
+            http,
+        );
+        let cx = Context::new();
+
+        let res = client.get_item_with_bib("K1", None, &cx).await;
+        assert!(
+            res.is_ok(),
+            "expected retry after transient TCP reset, got: {res:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
 }
