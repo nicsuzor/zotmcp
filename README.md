@@ -1,152 +1,134 @@
-# ZotMCP v2
+# ZotMCP
 
-Clean-break Rust MCP (`2026-07-28`) server for Zotero library search, full-text indexing, library write-back, and OpenAlex literature discovery.
+ZotMCP lets an AI assistant search, read, and add to a [Zotero](https://www.zotero.org) reference library. It keeps a local copy of the library's records and full text so searches are fast, and it is for researchers who want their assistant to work from their own references.
 
-> **v2.0.0 Notice:** ZotMCP v2 is a clean-break rewrite in Rust with zero backwards compatibility with legacy v0/v1 Python deployments, ChromaDB collections, or YAML configs.
+It is a single Rust program that speaks the Model Context Protocol (MCP), the standard way AI assistants call external tools.
 
-## Highlights
+## Run it
 
-- **Single Static Binary**: Pure Rust implementation (`zotmcp`) with bundled SQLite (`rusqlite`), pure-Rust TLS (`rustls`), and pure-Rust PDF extraction (`lopdf`) — no Python, `uv`, `poppler-utils`, or external vector database required.
-- **SQLite WAL + FTS5 + `vectors.sq8`**: Metadata, collections, sync cursors, and FTS5 lexical indexes live in SQLite (WAL mode), paired with an int8 scalar-quantized vector file (`vectors.sq8`) for compact, fast semantic similarity search.
-- **3-Arm Hybrid Retrieval**: Combines dense semantic vector search (`gemini-embedding-001`, 3072-d quantized to int8), SQLite FTS5 BM25 lexical search, and exact/fuzzy metadata matching (`citation_key`, DOI, title, author) via Reciprocal Rank Fusion (RRF).
-- **Two-Tier `/fulltext` Pipeline**: Fetches Zotero's server-side `/fulltext` index first and falls back to downloading PDF attachments and extracting text in-process via `lopdf`.
-- **Multi-Library Profiles**: Configure one or more Zotero user or group libraries with isolated sync cursors and per-tool profile selection.
-- **MCP `2026-07-28` + Stage 3 OpenTelemetry**: Supports both `stdio` (strictly pure newline-delimited JSON-RPC 2.0 on `stdout`, diagnostics on `stderr`) and Streamable HTTP (`axum` HTTP/1.1 & HTTP/2), with `server/discover` and OTLP trace export.
-- **Slim Distroless Container**: Multi-stage Docker build (`rust:1-bookworm` -> `gcr.io/distroless/cc-debian12:nonroot`, `< 50 MB`) running as non-root (`65532:65532`).
-
-## Quickstart
-
-### Build from Source
-
-Requires Rust stable (`>= 1.85`):
+Build from source (Rust stable):
 
 ```bash
 cargo build --release --locked
-./target/release/zotmcp --version
+./target/release/zotmcp serve --transport stdio                    # MCP over standard input and output
+./target/release/zotmcp serve --transport http --bind 127.0.0.1:8080
+./target/release/zotmcp sync --once                                # one sync pass, then exit
 ```
 
-### Run via Docker
-
-Pull the published container image from GitHub Container Registry and verify the binary version:
+Or run the published container, which serves HTTP:
 
 ```bash
-docker pull ghcr.io/nicsuzor/zotmcp:latest
-docker run --rm ghcr.io/nicsuzor/zotmcp:latest --version
-```
-
-Run the HTTP MCP server with a persistent data volume:
-
-```bash
-docker run --rm -p 8024:8024 \
-  -v zotmcp-data:/data \
+docker run --rm -p 8024:8024 -v zotmcp-data:/data \
   -e ZOTMCP_DB_PATH=/data/zotmcp.db \
-  -e ZOTMCP_VECTORS_PATH=/data/vectors.sq8 \
-  -e ZOTERO_API_KEY=... \
-  -e ZOTERO_LIBRARY_ID=... \
-  -e ZOTERO_LIBRARY_TYPE=group \
-  -e GEMINI_API_KEY=... \
-  ghcr.io/nicsuzor/zotmcp:latest serve --transport http
+  -e ZOTERO_API_KEY=... -e ZOTERO_LIBRARY_ID=... -e ZOTERO_LIBRARY_TYPE=group \
+  ghcr.io/nicsuzor/zotmcp:latest serve --transport http --bind 0.0.0.0:8024
 ```
 
-To build the image locally from source instead, run `docker build -f deploy/Dockerfile -t zotmcp:local .`.
+To use it from a desktop MCP client, register the command `zotmcp serve --transport stdio` with the environment variables below. For HTTP, point the client at `http://<host>:<port>/mcp`.
 
-## CLI Commands & Flags
+## How the interfaces work
 
-| Command | Description |
-| --- | --- |
-| `zotmcp serve --transport stdio` | Run the MCP `2026-07-28` server over `stdin`/`stdout` (JSON-RPC 2.0 only on `stdout`; logs on `stderr`). |
-| `zotmcp serve --transport http` | Run the Streamable HTTP MCP server (`axum`, default bind `0.0.0.0:8024`). |
-| `zotmcp sync --once` | Run a single incremental Zotero sync + two-tier `/fulltext` extraction + embedding pass and exit. |
-| `zotmcp --version` | Print the `zotmcp` version and exit. |
-| `zotmcp --help` | Display CLI flags and subcommands. |
+The server has one MCP endpoint and a health check. Tools answer from the local index where they can and call outside services only when they need to.
 
-Common flags on `serve` and `sync`:
-- `--transport <stdio|http>` (`serve` only) — Select MCP transport.
-- `--bind <ADDR>` / `--port <PORT>` (`serve --transport http`) — Override HTTP bind address/port.
-- `--profile <NAME>` — Restrict sync or default queries to a named library profile.
-- `--db-path <PATH>` — Path to the SQLite database file (also `ZOTMCP_DB_PATH`).
-- `--vectors-path <PATH>` — Path to the `vectors.sq8` file (also `ZOTMCP_VECTORS_PATH`).
+```mermaid
+flowchart LR
+    client["AI assistant or MCP client"]
 
-## Configuration & Environment Variables
+    subgraph zot["ZotMCP"]
+        stdio["Standard input and output"]
+        http["POST /mcp"]
+        health["GET /health and /healthz"]
+        read["Read tools"]
+        write["Write tools"]
+        sync["Background sync"]
+        index[("Local index: SQLite and vector file")]
+    end
+
+    zotero["Zotero API"]
+    catalogues["Public catalogues such as Crossref and OpenAlex"]
+    embed["Embedding provider"]
+
+    client --> stdio
+    client --> http
+    client --> health
+    stdio --> read
+    http --> read
+    stdio --> write
+    http --> write
+    read --> index
+    read -->|"GET only by default"| zotero
+    read -.->|"optional"| embed
+    read --> catalogues
+    write -->|"create and update"| zotero
+    write --> catalogues
+    write --> index
+    sync -->|"GET only by default"| zotero
+    sync --> index
+    sync -.->|"optional"| embed
+```
+
+MCP methods handled: `server/discover`, `initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`, and the `tasks/*` methods for long-running calls. Protocol revisions `2026-07-28`, `2025-11-25`, and `2025-06-18` are accepted. The HTTP server has no login of its own, so bind it to a trusted address.
+
+| Tool | Writes to Zotero? | What it does |
+| --- | --- | --- |
+| `search_library` | No | Searches the local index by meaning, by keyword, and by exact fields such as title or DOI, and merges the results. |
+| `get_item` | No | Returns one item's details, citation, collections, attachments, and notes. |
+| `read_fulltext` | No (see below) | Reads or searches the text of an item's PDF, a page range at a time. |
+| `list_collections` | No | Lists the library's collections. |
+| `library_status` | No | Reports how much is indexed and how current the sync is. |
+| `query_openalex` | No | Looks up works, citations, and authors in the OpenAlex catalogue. |
+| `ingest_work` | Yes | Finds a work's details from a DOI, ISBN, URL, or title, checks for duplicates, and creates the item (with an open-access PDF if one is found). |
+| `update_item` | Yes | Changes fields, tags, or collections on an existing item. |
+| `attach_pdf` | Yes | Uploads a PDF to an item and indexes its text. |
+| `add_note` | Yes | Adds a note to an item. |
+
+### What reads and what writes
+
+Background sync and `read_fulltext` only read from Zotero. They download records, Zotero's stored full text, and PDF files, then extract and index text locally. The one exception is opt-in: with `ZOTMCP_SYNC_WRITEBACK_FULLTEXT=true`, text that ZotMCP extracts from a PDF is also saved back to Zotero's full-text store. It is off by default.
+
+Otherwise the only things that write to Zotero are the four write tools above, and only when a client calls them. No tool deletes items.
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client
+    participant Z as ZotMCP
+    participant I as Local index
+    participant A as Zotero API
+
+    C->>Z: POST /mcp tools/call read_fulltext
+    Z->>I: Look up stored text
+    alt Text already indexed
+        I-->>Z: Pages
+    else Not indexed yet
+        Z->>A: GET full text or PDF file
+        A-->>Z: Text or PDF
+        Z->>I: Store extracted pages
+    end
+    Z-->>C: Requested pages
+```
+
+## Configuration
+
+Settings come from environment variables.
 
 | Variable | Purpose |
 | --- | --- |
-| `ZOTMCP_DB_PATH` | Path to SQLite WAL database (stores items, collections, FTS5 chunks, and sync cursors). |
-| `ZOTMCP_VECTORS_PATH` | Path to `vectors.sq8` scalar-quantized int8 embedding store. |
-| `ZOTMCP_HTTP_ADDR` | HTTP listen address for `serve --transport http` (default `0.0.0.0:8024`). |
-| `ZOTMCP_PROFILES` | JSON or structured multi-library profile definition mapping profile names to Zotero library IDs, types, and credentials. |
-| `ZOTERO_API_KEY` | Zotero Web API v3 key (default single-library profile). |
-| `ZOTERO_LIBRARY_ID` | Numeric Zotero user or group library ID. |
-| `ZOTERO_LIBRARY_TYPE` | `user` or `group`. |
-| `ZOTERO_BASE_URL` | Optional Zotero API base URL override (used for local mock servers in tests). |
-| `GEMINI_API_KEY` | Google Gemini API key for `gemini-embedding-001` query and chunk embeddings. |
-| `GEMINI_BASE_URL` | Optional Gemini API base URL override (used for local mock servers in tests). |
-| `OPENALEX_EMAIL` | Optional polite-pool contact email for OpenAlex requests. |
-| `OPENALEX_API_KEY` | Optional OpenAlex API key. |
-| `OPENALEX_BASE_URL` | Optional OpenAlex API base URL override (used for local mock servers in tests). |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Optional OTLP HTTP/protobuf endpoint for Stage 3 OpenTelemetry trace export. |
-| `OTEL_SERVICE_NAME` | Service name attached to emitted OTel spans (defaults to `zotmcp`). |
-| `RUST_LOG` | `tracing-subscriber` log filter (always emitted to `stderr`, never `stdout`). |
+| `ZOTERO_API_KEY` | Zotero API key. A read-only key is enough unless you use the write tools. |
+| `ZOTERO_LIBRARY_ID` | The library's numeric ID. |
+| `ZOTERO_LIBRARY_TYPE` | `group` (default) or `user`. |
+| `ZOTMCP_MODE` | `cloud` (default, the Zotero web API), `local` (the Zotero desktop app on the same machine), or `offline` (no contact with Zotero). |
+| `ZOTMCP_DB_PATH` | SQLite database file. Default `./data/zotmcp.db`. |
+| `ZOTMCP_VECTORS_PATH` | Vector file. Defaults to `vectors.sq8` beside the database. |
+| `ZOTMCP_SYNC_WRITEBACK_FULLTEXT` | `true` lets sync and `read_fulltext` save extracted text back to Zotero. Default `false`. |
+| `ZOTMCP_PROFILES_JSON` | Optional JSON describing more than one library. Tools take a `library` argument to choose between them. |
+| `EMBEDDER_PROVIDER`, `EMBEDDER_API_KEY` | Optional. `voyage`, `gemini`, or `openai`, to enable search by meaning. Without one, search uses keywords and exact fields. |
+| `MISTRAL_API_KEY` | Optional. Text recognition for scanned PDFs. |
+| `OPENALEX_API_KEY`, `UNPAYWALL_EMAIL` | Optional credentials for the catalogue lookups. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Optional. Where to send OpenTelemetry traces. |
 
-### Multi-Library Profiles
+Logs always go to standard error, so standard output carries only protocol messages.
 
-ZotMCP v2 supports multiple Zotero libraries side by side through `ZOTMCP_PROFILES`. Each profile maintains its own `library_type` (`user` or `group`), `library_id`, `api_key`, and incremental `Last-Modified-Version` sync cursor inside SQLite. Tools accept an optional `profile` parameter to target a specific library or search across configured profiles.
-
-## Converged 10-Tool MCP (`2026-07-28`) Surface
-
-### Library Retrieval & Status
-
-1. **`search_library`** — 3-arm hybrid retrieval across the indexed Zotero library combining dense semantic similarity (`vectors.sq8`), SQLite FTS5 BM25, and exact/fuzzy metadata matching, fused via RRF. Supports filtering by `profile`, `collections`, `citation_keys`, `tags`, and result limit.
-2. **`get_item`** — Retrieve full metadata, creators, identifiers (DOI, ISBN, citation key), tags, collections, and abstract for an item by Zotero key or citation key.
-3. **`read_fulltext`** — Read extracted full text for a library item by chunk range or page/offset window without overflowing context budgets.
-4. **`list_collections`** — List Zotero collections, hierarchy keys, and indexed item counts for a library profile.
-5. **`library_status`** — Return local index health: schema status, indexed item/chunk/vector counts, configured profiles, and last synced library versions.
-
-### Ingestion & Library Write-Back
-
-6. **`ingest_work`** — Resolve or create a bibliographic work in Zotero (supporting metadata/DOI input and deduplication checks) and update the local index.
-7. **`update_item`** — Perform non-destructive updates to an existing Zotero item's metadata fields, tags, or collection memberships.
-8. **`attach_pdf`** — Upload a PDF attachment to a Zotero item, run pure-Rust `lopdf` text extraction, and index chunks/vectors locally.
-9. **`add_note`** — Create a child note attached to a Zotero item.
-
-### External Literature Discovery
-
-10. **`query_openalex`** — Unified OpenAlex discovery tool supporting work search, work detail lookup, forward citations, referenced works, and author publication discovery with lean default payload projections and optional field opt-in.
-
-## MCP Client Integration
-
-### `stdio` Transport
-
-```json
-{
-  "mcpServers": {
-    "zotmcp": {
-      "command": "zotmcp",
-      "args": ["serve", "--transport", "stdio"],
-      "env": {
-        "ZOTMCP_DB_PATH": "/data/zotmcp.db",
-        "ZOTMCP_VECTORS_PATH": "/data/vectors.sq8",
-        "ZOTERO_API_KEY": "your-zotero-key",
-        "ZOTERO_LIBRARY_ID": "123456",
-        "ZOTERO_LIBRARY_TYPE": "group",
-        "GEMINI_API_KEY": "your-gemini-key"
-      }
-    }
-  }
-}
-```
-
-### Streamable HTTP Transport
-
-Start the server:
-
-```bash
-zotmcp serve --transport http
-```
-
-Point any MCP `2026-07-28` client at `http://localhost:8024/mcp`.
-
-## Development & Testing
+## Development
 
 ```bash
 cargo fmt --all -- --check
@@ -154,6 +136,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-All tests in this repository are strictly hermetic: they spin up local mock HTTP servers (`axum` / `tokio`) and ephemeral temp directories, and never connect to live external Zotero, Gemini, or OpenAlex accounts.
+The tests use local mock servers and never contact Zotero or any other outside service. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for storage, search, and tracing internals.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for storage formats, retrieval internals, and observability design.
+## Licence
+
+MIT.
