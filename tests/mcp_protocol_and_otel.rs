@@ -41,6 +41,7 @@ fn build_test_state(
         db_path: PathBuf::from(":memory:"),
         vectors_path: PathBuf::from(":memory:"),
         allow_delete: false,
+        sync_writeback_fulltext: false,
     };
     profiles.insert("default".to_string(), profile.clone());
     let base_cfg = AppConfig::from_lookup(|_| None).unwrap();
@@ -153,6 +154,24 @@ fn span_attr_bool(span: &SpanData, key: &str) -> Option<bool> {
     })
 }
 
+fn assert_instructions_omitted_or_non_empty(result: &Value, context: &str) {
+    let obj = result
+        .as_object()
+        .unwrap_or_else(|| panic!("{context}: result must be a JSON object"));
+    assert_ne!(
+        obj.get("instructions"),
+        Some(&Value::Null),
+        "{context}: instructions must never be null"
+    );
+    match obj.get("instructions") {
+        None => {}
+        Some(Value::String(s)) if !s.is_empty() => {}
+        Some(other) => {
+            panic!("{context}: instructions must be absent or a non-empty string, got {other}")
+        }
+    }
+}
+
 #[tokio::test]
 async fn http_discover_dual_era_initialize_and_sep2549_caching() {
     let exporter = InMemorySpanExporter::default();
@@ -167,7 +186,7 @@ async fn http_discover_dual_era_initialize_and_sep2549_caching() {
     assert_eq!(health_json["status"], "ok");
     assert_eq!(health_json["version"], env!("CARGO_PKG_VERSION"));
 
-    // server/discover with SEP-2549 + alphabetical OnceLock tools + instructions: null
+    // server/discover with SEP-2549 + alphabetical OnceLock tools + no null instructions
     let (status, hdrs, disc1) = post_mcp(
         &client,
         &base,
@@ -188,7 +207,7 @@ async fn http_discover_dual_era_initialize_and_sep2549_caching() {
         res1.get("serverInfo"),
         Some(&json!({"name": "zotmcp", "version": env!("CARGO_PKG_VERSION")}))
     );
-    assert_eq!(res1.get("instructions"), Some(&Value::Null));
+    assert_instructions_omitted_or_non_empty(&disc1["result"], "server/discover");
     assert_eq!(
         res1.get("capabilities"),
         Some(&json!({
@@ -312,10 +331,7 @@ async fn http_discover_dual_era_initialize_and_sep2549_caching() {
             Some(ver)
         );
         assert_eq!(body["result"]["protocolVersion"], ver);
-        assert_eq!(
-            body["result"].as_object().unwrap().get("instructions"),
-            Some(&Value::Null)
-        );
+        assert_instructions_omitted_or_non_empty(&body["result"], &format!("initialize ({ver})"));
         assert_eq!(
             body["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"],
             json!({})

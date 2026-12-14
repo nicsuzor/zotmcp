@@ -235,6 +235,7 @@ impl SyncEngine {
         // 1) Collections delta (and detect Zotero-Server-ID reset)
         let mut col_resp = self.zotero.get_collections_since(since_ver, cx).await?;
         let mut active_server_id = col_resp.server_id.clone().or(stored_server_id.clone());
+        let mut server_id_reset = false;
         if let (Some(prev), Some(curr)) = (&stored_server_id, &col_resp.server_id) {
             if prev != curr && since_ver > 0 {
                 tracing::warn!(
@@ -243,6 +244,7 @@ impl SyncEngine {
                     "Zotero-Server-ID changed; resetting cursor to 0"
                 );
                 since_ver = 0;
+                server_id_reset = true;
                 col_resp = self.zotero.get_collections_since(0, cx).await?;
                 active_server_id = col_resp.server_id.clone();
             }
@@ -259,190 +261,136 @@ impl SyncEngine {
         for raw_col in &col_resp.data {
             if let Some(col) = parse_collection(raw_col, &library_id) {
                 max_ver = max_ver.max(col.version);
-                self.db.upsert_collection(&col)?;
-                report.collections_synced += 1;
+                let already_current = !server_id_reset
+                    && self
+                        .db
+                        .get_collection_version(&col.collection_key)?
+                        .is_some_and(|v| v >= col.version);
+                if !already_current {
+                    self.db.upsert_collection(&col)?;
+                    report.collections_synced += 1;
+                }
             }
         }
 
-        // 2) Items delta (`?since=<ver>&include=data,bib`)
-        let items_resp = self.zotero.get_items_since(since_ver, cx).await?;
-        if let Some(v) = items_resp.last_modified_version {
+        // 2) Stream items delta page-by-page (`?since=<ver>&include=data,bib`), persisting
+        //    each page incrementally into SQLite before requesting the next page.
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut referenced_parents: HashSet<String> = HashSet::new();
+        let mut pdf_attachments: HashMap<String, AttachmentInfo> = HashMap::new();
+        let mut deferred_annotations: Vec<Value> = Vec::new();
+
+        let items_meta = self
+            .zotero
+            .stream_items_since(since_ver, cx, |page, page_meta| {
+                if let Some(v) = page_meta.last_modified_version {
+                    max_ver = max_ver.max(v);
+                }
+                if page_meta.server_id.is_some() {
+                    active_server_id = page_meta.server_id.clone();
+                }
+                let mut sweep = ItemSweepState {
+                    library_id: &library_id,
+                    server_id_reset,
+                    max_ver: &mut max_ver,
+                    seen_keys: &mut seen_keys,
+                    referenced_parents: &mut referenced_parents,
+                    pdf_attachments: &mut pdf_attachments,
+                    deferred_annotations: &mut deferred_annotations,
+                    report: &mut report,
+                };
+                self.process_item_batch(&page, &mut sweep)
+            })
+            .await?;
+        if let Some(v) = items_meta.last_modified_version {
             max_ver = max_ver.max(v);
         }
-        if items_resp.server_id.is_some() {
-            active_server_id = items_resp.server_id.clone();
+        if items_meta.server_id.is_some() {
+            active_server_id = items_meta.server_id.clone();
         }
 
-        // Collect all parent keys referenced by child items so we can fetch missing parents in 50-key batches
-        let mut raw_items = items_resp.data;
-        let seen_keys: HashSet<String> = raw_items
-            .iter()
-            .filter_map(|v| v.get("key").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        let mut missing_parents: Vec<String> = Vec::new();
-        for v in &raw_items {
-            if let Some(parent) = v
-                .get("data")
-                .and_then(|d| d.get("parentItem"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                if !seen_keys.contains(parent) && self.db.get_item(parent)?.is_none() {
-                    missing_parents.push(parent.to_string());
-                }
+        // Resolve any missing parents referenced across pages in 50-key batches.
+        let mut fetched_missing = HashSet::new();
+        loop {
+            let mut missing_parents: Vec<String> = referenced_parents
+                .iter()
+                .filter(|parent| {
+                    !seen_keys.contains(*parent)
+                        && !fetched_missing.contains(*parent)
+                        && self
+                            .db
+                            .get_item_version_and_status(parent)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                })
+                .cloned()
+                .collect();
+            if missing_parents.is_empty() {
+                break;
             }
-        }
-        if !missing_parents.is_empty() {
             missing_parents.sort();
             missing_parents.dedup();
+            for p in &missing_parents {
+                fetched_missing.insert(p.clone());
+            }
             let batch_resp = self.zotero.get_items_batch(&missing_parents, cx).await?;
-            raw_items.extend(batch_resp.data);
-        }
-
-        let mut pdf_attachments: HashMap<String, AttachmentInfo> = HashMap::new();
-        let mut child_notes: Vec<NoteRecord> = Vec::new();
-        let mut child_annotations: Vec<AnnotationRecord> = Vec::new();
-
-        for raw in &raw_items {
-            let data = raw.get("data").unwrap_or(raw);
-            let item_type = data
-                .get("itemType")
-                .and_then(Value::as_str)
-                .unwrap_or("document");
-            let key = raw
-                .get("key")
-                .or_else(|| data.get("key"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if key.is_empty() {
-                continue;
+            if let Some(v) = batch_resp.last_modified_version {
+                max_ver = max_ver.max(v);
             }
-            let version = raw
-                .get("version")
-                .or_else(|| data.get("version"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            max_ver = max_ver.max(version);
-
-            match item_type {
-                "note" => {
-                    if let Some(parent_key) = data
-                        .get("parentItem")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let body = strip_html_tags(
-                            data.get("note").and_then(Value::as_str).unwrap_or_default(),
-                        );
-                        child_notes.push(NoteRecord {
-                            note_key: key,
-                            parent_item_key: parent_key.to_string(),
-                            library_id: library_id.clone(),
-                            content_hash: sha256_hex(&body),
-                            body_text: body,
-                            version,
-                        });
-                    }
-                }
-                "annotation" => {
-                    let attachment_key = data
-                        .get("parentItem")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let parent_item_key = attachment_key
-                        .as_deref()
-                        .and_then(|ak| self.db.get_item(ak).ok().flatten())
-                        .and_then(|att| att.parent_item_key)
-                        .or_else(|| attachment_key.clone())
-                        .unwrap_or_default();
-                    if !parent_item_key.is_empty() {
-                        child_annotations.push(AnnotationRecord {
-                            annotation_key: key,
-                            parent_item_key,
-                            attachment_key,
-                            library_id: library_id.clone(),
-                            annotation_type: data
-                                .get("annotationType")
-                                .and_then(Value::as_str)
-                                .unwrap_or("highlight")
-                                .to_string(),
-                            text: data
-                                .get("annotationText")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            comment: data
-                                .get("annotationComment")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            page_label: data
-                                .get("annotationPageLabel")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            color: data
-                                .get("annotationColor")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            version,
-                            raw_json: raw.to_string(),
-                        });
-                    }
-                }
-                _ => {
-                    if let Some(rec) = parse_item_record(raw, &library_id) {
-                        if item_type == "attachment" && is_pdf_attachment(data) {
-                            pdf_attachments.insert(
-                                key.clone(),
-                                AttachmentInfo {
-                                    attachment_key: key.clone(),
-                                    parent_item_key: rec.parent_item_key.clone(),
-                                    version,
-                                },
-                            );
-                        }
-                        self.db.upsert_item(&rec)?;
-                        report.items_synced += 1;
-                    }
-                }
+            if batch_resp.server_id.is_some() {
+                active_server_id = batch_resp.server_id.clone();
             }
-        }
-
-        for note in &child_notes {
-            if self.db.upsert_note(note)? {
-                report.notes_synced += 1;
+            if batch_resp.data.is_empty() {
+                break;
             }
-        }
-        for ann in &child_annotations {
-            self.db.upsert_annotation(ann)?;
-            report.annotations_synced += 1;
+            let mut sweep = ItemSweepState {
+                library_id: &library_id,
+                server_id_reset,
+                max_ver: &mut max_ver,
+                seen_keys: &mut seen_keys,
+                referenced_parents: &mut referenced_parents,
+                pdf_attachments: &mut pdf_attachments,
+                deferred_annotations: &mut deferred_annotations,
+                report: &mut report,
+            };
+            self.process_item_batch(&batch_resp.data, &mut sweep)?;
         }
 
-        // 3) Fulltext delta (`/fulltext?since=<ver>`) + Tier-1/Tier-2 extraction + PUT writeback
+        // Persist any annotations whose attachment item arrived on a later page or batch.
+        for raw in deferred_annotations {
+            self.persist_annotation_raw(&raw, &library_id, server_id_reset, &mut report, false)?;
+        }
+
+        // 3) Fulltext delta (`/fulltext?since=<ver>`) + Tier-1/Tier-2 extraction + optional PUT writeback
         let ft_resp = self.zotero.get_fulltext_since(since_ver, cx).await?;
         if let Some(v) = ft_resp.last_modified_version {
             max_ver = max_ver.max(v);
         }
         for (att_key, ft_ver) in ft_resp.data {
             max_ver = max_ver.max(ft_ver);
-            pdf_attachments.entry(att_key.clone()).or_insert_with(|| {
-                let parent_item_key = self
-                    .db
-                    .get_item(&att_key)
-                    .ok()
-                    .flatten()
-                    .and_then(|it| it.parent_item_key);
-                AttachmentInfo {
-                    attachment_key: att_key,
-                    parent_item_key,
-                    version: ft_ver,
-                }
-            });
+            pdf_attachments
+                .entry(att_key.clone())
+                .and_modify(|existing| {
+                    existing.version = existing.version.max(ft_ver);
+                })
+                .or_insert_with(|| {
+                    let parent_item_key = self
+                        .db
+                        .get_item(&att_key)
+                        .ok()
+                        .flatten()
+                        .and_then(|it| it.parent_item_key);
+                    AttachmentInfo {
+                        attachment_key: att_key,
+                        parent_item_key,
+                        version: ft_ver,
+                    }
+                });
         }
 
         for info in pdf_attachments.values() {
-            self.sync_attachment_fulltext(info, &library_id, &mut report, cx)
+            self.sync_attachment_fulltext(info, &library_id, server_id_reset, &mut report, cx)
                 .await?;
         }
 
@@ -472,13 +420,271 @@ impl SyncEngine {
         Ok(report)
     }
 
+    fn process_item_batch(
+        &self,
+        raw_items: &[Value],
+        sweep: &mut ItemSweepState<'_>,
+    ) -> Result<()> {
+        let mut batch_notes: Vec<NoteRecord> = Vec::new();
+        let mut batch_annotations: Vec<Value> = Vec::new();
+
+        for raw in raw_items {
+            let data = raw.get("data").unwrap_or(raw);
+            let key = raw
+                .get("key")
+                .or_else(|| data.get("key"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if key.is_empty() {
+                continue;
+            }
+            sweep.seen_keys.insert(key.clone());
+            if let Some(parent) = data
+                .get("parentItem")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                sweep.referenced_parents.insert(parent.to_string());
+            }
+
+            let item_type = data
+                .get("itemType")
+                .and_then(Value::as_str)
+                .unwrap_or("document");
+            let version = raw
+                .get("version")
+                .or_else(|| data.get("version"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            *sweep.max_ver = (*sweep.max_ver).max(version);
+
+            match item_type {
+                "note" => {
+                    if let Some(parent_key) = data
+                        .get("parentItem")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let body = strip_html_tags(
+                            data.get("note").and_then(Value::as_str).unwrap_or_default(),
+                        );
+                        batch_notes.push(NoteRecord {
+                            note_key: key,
+                            parent_item_key: parent_key.to_string(),
+                            library_id: sweep.library_id.to_string(),
+                            content_hash: sha256_hex(&body),
+                            body_text: body,
+                            version,
+                        });
+                    }
+                }
+                "annotation" => {
+                    batch_annotations.push(raw.clone());
+                }
+                _ => {
+                    if item_type == "attachment" && is_pdf_attachment(data) {
+                        let parent_item_key = data
+                            .get("parentItem")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        sweep
+                            .pdf_attachments
+                            .entry(key.clone())
+                            .and_modify(|existing| {
+                                existing.version = existing.version.max(version);
+                                if existing.parent_item_key.is_none() {
+                                    existing.parent_item_key = parent_item_key.clone();
+                                }
+                            })
+                            .or_insert_with(|| AttachmentInfo {
+                                attachment_key: key.clone(),
+                                parent_item_key,
+                                version,
+                            });
+                    }
+
+                    let already_current = !sweep.server_id_reset
+                        && self
+                            .db
+                            .get_item_version_and_status(&key)?
+                            .is_some_and(|(v, _)| v >= version);
+                    if !already_current {
+                        if let Some(rec) = parse_item_record(raw, sweep.library_id) {
+                            self.db.upsert_item(&rec)?;
+                            sweep.report.items_synced += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for note in &batch_notes {
+            let already_current = !sweep.server_id_reset
+                && self
+                    .db
+                    .get_note_version(&note.note_key)?
+                    .is_some_and(|v| v >= note.version);
+            if !already_current && self.db.upsert_note(note)? {
+                sweep.report.notes_synced += 1;
+            }
+        }
+
+        for raw in batch_annotations {
+            if !self.persist_annotation_raw(
+                &raw,
+                sweep.library_id,
+                sweep.server_id_reset,
+                sweep.report,
+                true,
+            )? {
+                sweep.deferred_annotations.push(raw);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn persist_annotation_raw(
+        &self,
+        raw: &Value,
+        library_id: &str,
+        server_id_reset: bool,
+        report: &mut SyncReport,
+        defer_if_attachment_missing: bool,
+    ) -> Result<bool> {
+        let data = raw.get("data").unwrap_or(raw);
+        let key = raw
+            .get("key")
+            .or_else(|| data.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if key.is_empty() {
+            return Ok(true);
+        }
+        let version = raw
+            .get("version")
+            .or_else(|| data.get("version"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        let attachment_key = data
+            .get("parentItem")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let resolved_parent = if let Some(ak) = attachment_key.as_deref() {
+            match self.db.get_item(ak)? {
+                Some(att) => att.parent_item_key.or_else(|| Some(ak.to_string())),
+                None if defer_if_attachment_missing => return Ok(false),
+                None => Some(ak.to_string()),
+            }
+        } else {
+            None
+        };
+
+        let Some(parent_item_key) = resolved_parent.filter(|s| !s.is_empty()) else {
+            return Ok(true);
+        };
+
+        let already_current = !server_id_reset
+            && self
+                .db
+                .get_annotation_version(&key)?
+                .is_some_and(|v| v >= version);
+        if already_current {
+            return Ok(true);
+        }
+
+        let ann = AnnotationRecord {
+            annotation_key: key,
+            parent_item_key,
+            attachment_key,
+            library_id: library_id.to_string(),
+            annotation_type: data
+                .get("annotationType")
+                .and_then(Value::as_str)
+                .unwrap_or("highlight")
+                .to_string(),
+            text: data
+                .get("annotationText")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            comment: data
+                .get("annotationComment")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            page_label: data
+                .get("annotationPageLabel")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            color: data
+                .get("annotationColor")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            version,
+            raw_json: raw.to_string(),
+        };
+        self.db.upsert_annotation(&ann)?;
+        report.annotations_synced += 1;
+        Ok(true)
+    }
+
+    fn is_attachment_fulltext_up_to_date(
+        &self,
+        info: &AttachmentInfo,
+        target_item_key: &str,
+    ) -> Result<bool> {
+        let Some(ft) = self.db.get_fulltext(&info.attachment_key)? else {
+            return Ok(false);
+        };
+        if ft.version < info.version {
+            return Ok(false);
+        }
+        let ft_complete = if ft.source == "zotero" {
+            !ft.pages.is_empty() && (ft.total_pages == 0 || ft.indexed_pages >= ft.total_pages)
+        } else {
+            true
+        };
+        if !ft_complete {
+            return Ok(false);
+        }
+        if ft.indexed_chars > 0
+            && self
+                .db
+                .get_attachment_chunk_ids(target_item_key, &info.attachment_key)?
+                .is_empty()
+        {
+            return Ok(false);
+        }
+        let target_complete = self
+            .db
+            .get_item_version_and_status(target_item_key)?
+            .is_some_and(|(_, status)| status == "complete");
+        Ok(target_complete)
+    }
+
     async fn sync_attachment_fulltext(
         &self,
         info: &AttachmentInfo,
         library_id: &str,
+        server_id_reset: bool,
         report: &mut SyncReport,
         cx: &Context,
     ) -> Result<()> {
+        let target_item_key = info
+            .parent_item_key
+            .as_deref()
+            .unwrap_or(&info.attachment_key);
+        if !server_id_reset && self.is_attachment_fulltext_up_to_date(info, target_item_key)? {
+            return Ok(());
+        }
+
         let outcome = sync_or_extract_attachment_fulltext(
             &self.zotero,
             &self.db,
@@ -686,7 +892,7 @@ pub async fn sync_or_extract_attachment_fulltext(
                 .await?;
 
         let combined = extracted.combined_text();
-        if !combined.is_empty() {
+        if !combined.is_empty() && zotero.profile().sync_writeback_fulltext {
             match zotero
                 .put_fulltext(
                     attachment_key,
@@ -774,6 +980,17 @@ pub async fn sync_or_extract_attachment_fulltext(
         wrote_back,
         chunks_queued,
     }))
+}
+
+struct ItemSweepState<'a> {
+    library_id: &'a str,
+    server_id_reset: bool,
+    max_ver: &'a mut u64,
+    seen_keys: &'a mut HashSet<String>,
+    referenced_parents: &'a mut HashSet<String>,
+    pdf_attachments: &'a mut HashMap<String, AttachmentInfo>,
+    deferred_annotations: &'a mut Vec<Value>,
+    report: &'a mut SyncReport,
 }
 
 #[derive(Debug, Clone)]
@@ -1183,6 +1400,7 @@ mod tests {
             db_path: PathBuf::from("/tmp/sync.db"),
             vectors_path: PathBuf::from("/tmp/sync.sq8"),
             allow_delete: false,
+            sync_writeback_fulltext: true,
         };
 
         let db = Database::open_in_memory().unwrap();
@@ -1222,5 +1440,902 @@ mod tests {
         assert_eq!(par.status, "complete");
         assert_eq!(par.citation_key, "doe2025stream");
         assert!(!vectors.read().unwrap().is_empty());
+    }
+
+    struct CountingEmbedder {
+        inner: MockEmbedder,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for CountingEmbedder {
+        fn model_name(&self) -> &str {
+            self.inner.model_name()
+        }
+
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+
+        async fn embed_documents(&self, texts: &[String], cx: &Context) -> Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.embed_documents(texts, cx).await
+        }
+
+        async fn embed_query(&self, query: &str, cx: &Context) -> Result<Vec<f32>> {
+            self.inner.embed_query(query, cx).await
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_once_persists_pages_incrementally_and_skips_reembedding_on_retry() {
+        use axum::extract::{Path as AxPath, Query};
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::Mutex;
+
+        // Part (a): Page 1 (100 items, Total-Results: 101) persists before Page 2 fails (HTTP 400).
+        let dir_a = tempfile::Builder::new()
+            .prefix("zotmcp_sync_a_")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let db_path_a = dir_a.path().join("zotmcp.db");
+        let vectors_path_a = dir_a.path().join("vectors.sq8");
+
+        let app_a = Router::new()
+            .route(
+                "/groups/42/collections",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10"), ("Zotero-Server-ID", "s1")],
+                        axum::Json(json!([])),
+                    )
+                }),
+            )
+            .route(
+                "/groups/42/items",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    let start = params
+                        .get("start")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if start == 0 {
+                        let items: Vec<Value> = (0..100)
+                            .map(|i| {
+                                let key = format!("ITEM_{i:03}");
+                                json!({
+                                    "key": key,
+                                    "version": 10,
+                                    "data": {
+                                        "key": key,
+                                        "itemType": "journalArticle",
+                                        "title": format!("Item {i}")
+                                    }
+                                })
+                            })
+                            .collect();
+                        (
+                            StatusCode::OK,
+                            [
+                                ("Last-Modified-Version", "10"),
+                                ("Zotero-Server-ID", "s1"),
+                                ("Total-Results", "101"),
+                            ],
+                            axum::Json(Value::Array(items)),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::BAD_REQUEST, "bad page 2").into_response()
+                    }
+                }),
+            );
+
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_a, app_a).await.unwrap();
+        });
+
+        let profile_a = LibraryProfile {
+            name: "test-a".to_string(),
+            mode: ZoteroMode::Cloud,
+            library_type: LibraryType::Group,
+            library_id: "42".to_string(),
+            api_key: Some("tok".to_string()),
+            api_base: format!("http://{addr_a}"),
+            stream_url: "wss://127.0.0.1:0".to_string(),
+            local_url: format!("http://{addr_a}"),
+            db_path: db_path_a.clone(),
+            vectors_path: vectors_path_a.clone(),
+            allow_delete: false,
+            sync_writeback_fulltext: false,
+        };
+        let db_a = Database::open(&db_path_a).unwrap();
+        let vectors_a = Arc::new(RwLock::new(
+            VectorStore::open_or_create(&vectors_path_a, 16).unwrap(),
+        ));
+        let embedder_a: Arc<dyn Embedder> = Arc::new(MockEmbedder::new(16));
+        let (queue_a, _worker_a) =
+            spawn_embedding_worker(db_a.clone(), vectors_a.clone(), Some(embedder_a));
+        let http_a = TracedHttpClient::new(None).unwrap();
+        let engine_a = SyncEngine::new(
+            ZoteroClient::new(profile_a, http_a),
+            db_a.clone(),
+            vectors_a,
+            queue_a,
+            None,
+        );
+
+        let res_a = engine_a.sync_once(&Context::new()).await;
+        assert!(res_a.is_err(), "expected page 2 HTTP 400 to fail sync_once");
+        assert!(
+            db_a.get_item("ITEM_000").unwrap().is_some(),
+            "expected page 1 items to persist before page 2 failure"
+        );
+        let last_ver_a = db_a
+            .get_sync_state("42")
+            .unwrap()
+            .map(|s| s.last_version)
+            .unwrap_or(0);
+        assert_eq!(last_ver_a, 0);
+
+        // Part (b): Sync 1 fails on /deleted (400) after P_DONE/ATT_DONE embed; Sync 2 retries
+        // from since_ver=0 without re-fetching or re-embedding ATT_DONE.
+        let dir_b = tempfile::Builder::new()
+            .prefix("zotmcp_sync_b_")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let db_path_b = dir_b.path().join("zotmcp.db");
+        let vectors_path_b = dir_b.path().join("vectors.sq8");
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let ft_calls: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let file_calls: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let phase_col = phase.clone();
+        let phase_items = phase.clone();
+        let phase_ft_list = phase.clone();
+        let phase_del = phase.clone();
+        let ft_calls_srv = ft_calls.clone();
+        let file_calls_srv = file_calls.clone();
+
+        let app_b = Router::new()
+            .route(
+                "/groups/42/collections",
+                get(move || {
+                    let p = phase_col.clone();
+                    async move {
+                        let ver = if p.load(Ordering::SeqCst) == 0 {
+                            "10"
+                        } else {
+                            "11"
+                        };
+                        (
+                            [("Last-Modified-Version", ver), ("Zotero-Server-ID", "s1")],
+                            axum::Json(json!([])),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/items",
+                get(move || {
+                    let p = phase_items.clone();
+                    async move {
+                        let done_pair = vec![
+                            json!({
+                                "key": "P_DONE",
+                                "version": 10,
+                                "data": {
+                                    "key": "P_DONE",
+                                    "itemType": "journalArticle",
+                                    "title": "Done Paper",
+                                    "creators": [{"lastName": "Ada", "firstName": "Lovelace"}],
+                                    "date": "2024"
+                                }
+                            }),
+                            json!({
+                                "key": "ATT_DONE",
+                                "version": 10,
+                                "data": {
+                                    "key": "ATT_DONE",
+                                    "parentItem": "P_DONE",
+                                    "itemType": "attachment",
+                                    "contentType": "application/pdf",
+                                    "filename": "done.pdf"
+                                }
+                            }),
+                        ];
+                        if p.load(Ordering::SeqCst) == 0 {
+                            (
+                                [("Last-Modified-Version", "10"), ("Zotero-Server-ID", "s1")],
+                                axum::Json(Value::Array(done_pair)),
+                            )
+                        } else {
+                            let mut all = done_pair;
+                            all.push(json!({
+                                "key": "P_NEW",
+                                "version": 11,
+                                "data": {
+                                    "key": "P_NEW",
+                                    "itemType": "journalArticle",
+                                    "title": "New Paper",
+                                    "creators": [{"lastName": "Grace", "firstName": "Hopper"}],
+                                    "date": "2025"
+                                }
+                            }));
+                            all.push(json!({
+                                "key": "ATT_NEW",
+                                "version": 11,
+                                "data": {
+                                    "key": "ATT_NEW",
+                                    "parentItem": "P_NEW",
+                                    "itemType": "attachment",
+                                    "contentType": "application/pdf",
+                                    "filename": "new.pdf"
+                                }
+                            }));
+                            (
+                                [("Last-Modified-Version", "11"), ("Zotero-Server-ID", "s1")],
+                                axum::Json(Value::Array(all)),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/fulltext",
+                get(move || {
+                    let p = phase_ft_list.clone();
+                    async move {
+                        if p.load(Ordering::SeqCst) == 0 {
+                            (
+                                [("Last-Modified-Version", "10")],
+                                axum::Json(json!({"ATT_DONE": 10})),
+                            )
+                        } else {
+                            (
+                                [("Last-Modified-Version", "11")],
+                                axum::Json(json!({"ATT_DONE": 10, "ATT_NEW": 11})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/items/{key}/fulltext",
+                get(move |AxPath(key): AxPath<String>| {
+                    let calls = ft_calls_srv.clone();
+                    async move {
+                        *calls.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+                        let content = match key.as_str() {
+                            "ATT_DONE" => {
+                                "Done paper extracted page one content.\x0cDone paper page two."
+                            }
+                            _ => "New paper extracted page one content.",
+                        };
+                        axum::Json(json!({
+                            "content": content,
+                            "indexedPages": 1,
+                            "totalPages": 1
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/items/{key}/file",
+                get(move |AxPath(key): AxPath<String>| {
+                    let calls = file_calls_srv.clone();
+                    async move {
+                        *calls.lock().unwrap().entry(key).or_insert(0) += 1;
+                        (StatusCode::NOT_FOUND, "not used for tier1")
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/deleted",
+                get(move || {
+                    let p = phase_del.clone();
+                    async move {
+                        if p.load(Ordering::SeqCst) == 0 {
+                            (StatusCode::BAD_REQUEST, "forced deleted failure").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [("Last-Modified-Version", "11")],
+                                axum::Json(json!({"items": [], "collections": []})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_b, app_b).await.unwrap();
+        });
+
+        let profile_b = LibraryProfile {
+            name: "test-b".to_string(),
+            mode: ZoteroMode::Cloud,
+            library_type: LibraryType::Group,
+            library_id: "42".to_string(),
+            api_key: Some("tok".to_string()),
+            api_base: format!("http://{addr_b}"),
+            stream_url: "wss://127.0.0.1:0".to_string(),
+            local_url: format!("http://{addr_b}"),
+            db_path: db_path_b.clone(),
+            vectors_path: vectors_path_b.clone(),
+            allow_delete: false,
+            sync_writeback_fulltext: false,
+        };
+        let db_b = Database::open(&db_path_b).unwrap();
+        let vectors_b = Arc::new(RwLock::new(
+            VectorStore::open_or_create(&vectors_path_b, 16).unwrap(),
+        ));
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let embedder_b: Arc<dyn Embedder> = Arc::new(CountingEmbedder {
+            inner: MockEmbedder::new(16),
+            calls: embed_calls.clone(),
+        });
+        let (queue_b, _worker_b) =
+            spawn_embedding_worker(db_b.clone(), vectors_b.clone(), Some(embedder_b));
+        let http_b = TracedHttpClient::new(None).unwrap();
+        let engine_b = SyncEngine::new(
+            ZoteroClient::new(profile_b, http_b),
+            db_b.clone(),
+            vectors_b,
+            queue_b,
+            None,
+        );
+
+        let res1 = engine_b.sync_once(&Context::new()).await;
+        assert!(res1.is_err(), "expected /deleted HTTP 400 to fail sync 1");
+        let ver_after_1 = db_b
+            .get_sync_state("42")
+            .unwrap()
+            .map(|s| s.last_version)
+            .unwrap_or(0);
+        assert_eq!(ver_after_1, 0);
+
+        for _ in 0..40 {
+            if db_b
+                .get_item("P_DONE")
+                .unwrap()
+                .is_some_and(|i| i.status == "complete")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(db_b.get_item("P_DONE").unwrap().unwrap().status, "complete");
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+
+        let ft_done_after_1 = *ft_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0);
+        let file_done_after_1 = *file_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0);
+        assert_eq!(ft_done_after_1, 1);
+        assert_eq!(file_done_after_1, 0);
+
+        // Sync 2: retry from since_ver = 0 with P_DONE/ATT_DONE unchanged and P_NEW/ATT_NEW added.
+        phase.store(1, Ordering::SeqCst);
+        let rep2 = engine_b.sync_once(&Context::new()).await.unwrap();
+        assert!(rep2.new_version >= 11);
+        assert_eq!(
+            db_b.get_item("P_DONE").unwrap().unwrap().status,
+            "complete",
+            "P_DONE should stay complete without reverting to partial on retry"
+        );
+
+        for _ in 0..40 {
+            if db_b
+                .get_item("P_NEW")
+                .unwrap()
+                .is_some_and(|i| i.status == "complete")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(db_b.get_sync_state("42").unwrap().unwrap().last_version >= 11);
+        assert_eq!(db_b.get_item("P_DONE").unwrap().unwrap().status, "complete");
+        assert_eq!(db_b.get_item("P_NEW").unwrap().unwrap().status, "complete");
+        assert_eq!(
+            *ft_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0),
+            ft_done_after_1,
+            "ATT_DONE should have 0 extra /fulltext fetches on retry"
+        );
+        assert_eq!(
+            *file_calls.lock().unwrap().get("ATT_DONE").unwrap_or(&0),
+            file_done_after_1,
+            "ATT_DONE should have 0 extra /file fetches on retry"
+        );
+        assert_eq!(
+            embed_calls.load(Ordering::SeqCst),
+            2,
+            "only ATT_NEW should be embedded on retry"
+        );
+    }
+
+    fn make_two_page_pdf_bytes(p1_text: &str, p2_text: &str) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let mut kids = Vec::new();
+        for text in [p1_text, p2_text] {
+            let content = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![50.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(text)]),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let stream_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => stream_id,
+                "Resources" => resources_id,
+            });
+            kids.push(page_id.into());
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn sync_once_is_get_only_when_fulltext_writeback_unset_or_false() {
+        use axum::extract::Path as AxPath;
+        use axum::http::{Method, StatusCode};
+        use axum::middleware::{self, Next};
+        use axum::response::IntoResponse;
+        use std::sync::Mutex;
+
+        let pdf_bytes = Arc::new(make_two_page_pdf_bytes(
+            "Readonly sync page one corpus.",
+            "Readonly sync page two archival.",
+        ));
+        let non_get_requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let non_get_mw = non_get_requests.clone();
+        let pdf_srv = pdf_bytes.clone();
+
+        let app = Router::new()
+            .route(
+                "/groups/42/collections",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10"), ("Zotero-Server-ID", "s1")],
+                        axum::Json(json!([])),
+                    )
+                }),
+            )
+            .route(
+                "/groups/42/items",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10"), ("Zotero-Server-ID", "s1")],
+                        axum::Json(json!([
+                            {
+                                "key": "PAR_404",
+                                "version": 10,
+                                "data": {
+                                    "key": "PAR_404",
+                                    "itemType": "journalArticle",
+                                    "title": "Article Missing Fulltext",
+                                    "creators": [{"lastName": "Ada", "firstName": "Lovelace"}],
+                                    "date": "2025"
+                                }
+                            },
+                            {
+                                "key": "ATT_404",
+                                "version": 10,
+                                "data": {
+                                    "key": "ATT_404",
+                                    "parentItem": "PAR_404",
+                                    "itemType": "attachment",
+                                    "contentType": "application/pdf",
+                                    "filename": "missing.pdf"
+                                }
+                            },
+                            {
+                                "key": "PAR_PARTIAL",
+                                "version": 10,
+                                "data": {
+                                    "key": "PAR_PARTIAL",
+                                    "itemType": "journalArticle",
+                                    "title": "Article Partial Fulltext",
+                                    "creators": [{"lastName": "Grace", "firstName": "Hopper"}],
+                                    "date": "2025"
+                                }
+                            },
+                            {
+                                "key": "ATT_PARTIAL",
+                                "version": 10,
+                                "data": {
+                                    "key": "ATT_PARTIAL",
+                                    "parentItem": "PAR_PARTIAL",
+                                    "itemType": "attachment",
+                                    "contentType": "application/pdf",
+                                    "filename": "partial.pdf"
+                                }
+                            }
+                        ])),
+                    )
+                }),
+            )
+            .route(
+                "/groups/42/fulltext",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10")],
+                        axum::Json(json!({"ATT_404": 10, "ATT_PARTIAL": 10})),
+                    )
+                }),
+            )
+            .route(
+                "/groups/42/items/{key}/fulltext",
+                get(|AxPath(key): AxPath<String>| async move {
+                    if key == "ATT_PARTIAL" {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "content": "Only page one",
+                                "indexedPages": 1,
+                                "totalPages": 2
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::NOT_FOUND, "not indexed").into_response()
+                    }
+                })
+                .put(|| async { ([("Last-Modified-Version", "11")], StatusCode::NO_CONTENT) }),
+            )
+            .route(
+                "/groups/42/items/{key}/file",
+                get(move || {
+                    let bytes = pdf_srv.clone();
+                    async move { bytes.as_ref().clone() }
+                }),
+            )
+            .route(
+                "/groups/42/deleted",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10")],
+                        axum::Json(json!({"items": [], "collections": []})),
+                    )
+                }),
+            )
+            .layer(middleware::from_fn(
+                move |req: axum::extract::Request, next: Next| {
+                    let log = non_get_mw.clone();
+                    async move {
+                        if req.method() != Method::GET {
+                            log.lock()
+                                .unwrap()
+                                .push((req.method().to_string(), req.uri().path().to_string()));
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        for explicit_false in [None, Some("false")] {
+            non_get_requests.lock().unwrap().clear();
+            let dir = tempfile::Builder::new()
+                .prefix("zotmcp_ro_sync_")
+                .tempdir_in(std::env::temp_dir())
+                .unwrap();
+            let db_path = dir.path().join("zotmcp.db");
+            let vectors_path = dir.path().join("vectors.sq8");
+
+            let mut env = HashMap::new();
+            env.insert("ZOTMCP_MODE".to_string(), "cloud".to_string());
+            env.insert("ZOTERO_LIBRARY_TYPE".to_string(), "group".to_string());
+            env.insert("ZOTERO_LIBRARY_ID".to_string(), "42".to_string());
+            env.insert("ZOTERO_API_KEY".to_string(), "tok".to_string());
+            env.insert("ZOTERO_API_BASE".to_string(), format!("http://{addr}"));
+            env.insert(
+                "ZOTERO_STREAM_URL".to_string(),
+                "wss://127.0.0.1:0".to_string(),
+            );
+            env.insert("ZOTERO_LOCAL_URL".to_string(), format!("http://{addr}"));
+            env.insert("ZOTMCP_DB_PATH".to_string(), db_path.display().to_string());
+            env.insert(
+                "ZOTMCP_VECTORS_PATH".to_string(),
+                vectors_path.display().to_string(),
+            );
+            if let Some(val) = explicit_false {
+                env.insert(
+                    "ZOTMCP_SYNC_WRITEBACK_FULLTEXT".to_string(),
+                    val.to_string(),
+                );
+            }
+
+            let cfg = crate::config::AppConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+            let profile = cfg.profile(None).unwrap().clone();
+            let db = Database::open(&profile.db_path).unwrap();
+            let vectors = Arc::new(RwLock::new(
+                VectorStore::open_or_create(&profile.vectors_path, 16).unwrap(),
+            ));
+            let embedder: Arc<dyn Embedder> = Arc::new(MockEmbedder::new(16));
+            let (queue, _worker) =
+                spawn_embedding_worker(db.clone(), vectors.clone(), Some(embedder));
+            let http = TracedHttpClient::new(None).unwrap();
+            let engine = SyncEngine::new(
+                ZoteroClient::new(profile, http),
+                db.clone(),
+                vectors,
+                queue,
+                None,
+            );
+
+            let report = engine.sync_once(&Context::new()).await.unwrap();
+            assert_eq!(
+                non_get_requests.lock().unwrap().as_slice(),
+                &[],
+                "default sync_once must issue zero PUT/POST/PATCH/DELETE requests (explicit_false={explicit_false:?})"
+            );
+            assert_eq!(report.fulltext_writebacks, 0);
+            assert_eq!(report.fulltext_tier2_extracted, 2);
+
+            for _ in 0..40 {
+                let done_404 = db
+                    .get_item("PAR_404")
+                    .unwrap()
+                    .is_some_and(|i| i.status == "complete");
+                let done_partial = db
+                    .get_item("PAR_PARTIAL")
+                    .unwrap()
+                    .is_some_and(|i| i.status == "complete");
+                if done_404 && done_partial {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+
+            let ft_404 = db.get_fulltext("ATT_404").unwrap().unwrap();
+            assert_eq!(ft_404.indexed_pages, 2);
+            assert_eq!(ft_404.total_pages, 2);
+            assert_eq!(ft_404.source, "lopdf");
+
+            let ft_part = db.get_fulltext("ATT_PARTIAL").unwrap().unwrap();
+            assert_eq!(ft_part.indexed_pages, 2);
+            assert_eq!(ft_part.total_pages, 2);
+            assert_eq!(ft_part.source, "lopdf");
+
+            assert!(!db.get_chunks_for_item("PAR_404").unwrap().is_empty());
+            assert!(!db.get_chunks_for_item("PAR_PARTIAL").unwrap().is_empty());
+            let fts_hits = db.search_fts("archival", 10, None).unwrap();
+            assert_eq!(fts_hits.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_once_retry_extracts_fulltext_for_attachment_persisted_on_crashed_page() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let pdf_bytes = Arc::new(make_pdf_bytes(
+            "Recovered attachment fulltext after page crash.",
+        ));
+        let fail_page2 = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail_page2.clone();
+        let pdf_srv = pdf_bytes.clone();
+
+        let app = Router::new()
+            .route(
+                "/groups/42/collections",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10"), ("Zotero-Server-ID", "s1")],
+                        axum::Json(json!([])),
+                    )
+                }),
+            )
+            .route(
+                "/groups/42/items",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let fail = fail_flag.clone();
+                    async move {
+                        let start = params
+                            .get("start")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if start == 0 {
+                            let mut items = vec![
+                                json!({
+                                    "key": "PAR_CRASH",
+                                    "version": 10,
+                                    "data": {
+                                        "key": "PAR_CRASH",
+                                        "itemType": "journalArticle",
+                                        "title": "Crash Recovery Paper",
+                                        "date": "2025"
+                                    }
+                                }),
+                                json!({
+                                    "key": "ATT_CRASH",
+                                    "version": 10,
+                                    "data": {
+                                        "key": "ATT_CRASH",
+                                        "parentItem": "PAR_CRASH",
+                                        "itemType": "attachment",
+                                        "contentType": "application/pdf",
+                                        "filename": "crash.pdf"
+                                    }
+                                }),
+                            ];
+                            for i in 2..100 {
+                                let key = format!("FILL_{i:03}");
+                                items.push(json!({
+                                    "key": key,
+                                    "version": 10,
+                                    "data": {
+                                        "key": key,
+                                        "itemType": "journalArticle",
+                                        "title": format!("Filler {i}")
+                                    }
+                                }));
+                            }
+                            (
+                                StatusCode::OK,
+                                [
+                                    ("Last-Modified-Version", "10"),
+                                    ("Zotero-Server-ID", "s1"),
+                                    ("Total-Results", "101"),
+                                ],
+                                axum::Json(Value::Array(items)),
+                            )
+                                .into_response()
+                        } else if fail.load(Ordering::SeqCst) {
+                            (StatusCode::BAD_REQUEST, "page 2 crash").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [
+                                    ("Last-Modified-Version", "10"),
+                                    ("Zotero-Server-ID", "s1"),
+                                    ("Total-Results", "101"),
+                                ],
+                                axum::Json(json!([{
+                                    "key": "TAIL_100",
+                                    "version": 10,
+                                    "data": {
+                                        "key": "TAIL_100",
+                                        "itemType": "journalArticle",
+                                        "title": "Tail Item"
+                                    }
+                                }])),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/groups/42/fulltext",
+                get(|| async { ([("Last-Modified-Version", "10")], axum::Json(json!({}))) }),
+            )
+            .route(
+                "/groups/42/items/ATT_CRASH/fulltext",
+                get(|| async { (StatusCode::NOT_FOUND, "no tier1") }),
+            )
+            .route(
+                "/groups/42/items/ATT_CRASH/file",
+                get(move || {
+                    let bytes = pdf_srv.clone();
+                    async move { bytes.as_ref().clone() }
+                }),
+            )
+            .route(
+                "/groups/42/deleted",
+                get(|| async {
+                    (
+                        [("Last-Modified-Version", "10")],
+                        axum::Json(json!({"items": [], "collections": []})),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::Builder::new()
+            .prefix("zotmcp_att_crash_")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let db_path = dir.path().join("zotmcp.db");
+        let vectors_path = dir.path().join("vectors.sq8");
+
+        let profile = LibraryProfile {
+            name: "crash".to_string(),
+            mode: ZoteroMode::Cloud,
+            library_type: LibraryType::Group,
+            library_id: "42".to_string(),
+            api_key: Some("tok".to_string()),
+            api_base: format!("http://{addr}"),
+            stream_url: "wss://127.0.0.1:0".to_string(),
+            local_url: format!("http://{addr}"),
+            db_path: db_path.clone(),
+            vectors_path: vectors_path.clone(),
+            allow_delete: false,
+            sync_writeback_fulltext: false,
+        };
+        let db = Database::open(&db_path).unwrap();
+        let vectors = Arc::new(RwLock::new(
+            VectorStore::open_or_create(&vectors_path, 16).unwrap(),
+        ));
+        let embedder: Arc<dyn Embedder> = Arc::new(MockEmbedder::new(16));
+        let (queue, _worker) = spawn_embedding_worker(db.clone(), vectors.clone(), Some(embedder));
+        let http = TracedHttpClient::new(None).unwrap();
+        let engine = SyncEngine::new(
+            ZoteroClient::new(profile, http),
+            db.clone(),
+            vectors,
+            queue,
+            None,
+        );
+
+        // Sync 1 persists PAR_CRASH and ATT_CRASH ItemRecords on Page 1, then fails on Page 2.
+        assert!(engine.sync_once(&Context::new()).await.is_err());
+        assert!(db.get_item("ATT_CRASH").unwrap().is_some());
+        assert!(db.get_fulltext("ATT_CRASH").unwrap().is_none());
+
+        // Sync 2 recovers and MUST extract ATT_CRASH fulltext despite ATT_CRASH ItemRecord already existing at v10.
+        fail_page2.store(false, Ordering::SeqCst);
+        let report = engine.sync_once(&Context::new()).await.unwrap();
+        assert_eq!(report.fulltext_tier2_extracted, 1);
+
+        for _ in 0..40 {
+            if db
+                .get_item("PAR_CRASH")
+                .unwrap()
+                .is_some_and(|i| i.status == "complete")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            db.get_item("PAR_CRASH").unwrap().unwrap().status,
+            "complete"
+        );
+        assert!(db.get_fulltext("ATT_CRASH").unwrap().is_some());
+        assert!(!db.get_chunks_for_item("PAR_CRASH").unwrap().is_empty());
     }
 }

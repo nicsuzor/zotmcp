@@ -72,6 +72,7 @@ pub struct LibraryProfile {
     pub db_path: PathBuf,
     pub vectors_path: PathBuf,
     pub allow_delete: bool,
+    pub sync_writeback_fulltext: bool,
 }
 
 impl LibraryProfile {
@@ -121,6 +122,8 @@ struct ProfileOverride {
     vectors_path: Option<PathBuf>,
     #[serde(default)]
     allow_delete: Option<bool>,
+    #[serde(default)]
+    sync_writeback_fulltext: Option<bool>,
 }
 
 impl ProfileOverride {
@@ -157,6 +160,9 @@ impl ProfileOverride {
                 .clone()
                 .unwrap_or_else(|| base.vectors_path.clone()),
             allow_delete: self.allow_delete.unwrap_or(base.allow_delete),
+            sync_writeback_fulltext: self
+                .sync_writeback_fulltext
+                .unwrap_or(base.sync_writeback_fulltext),
         }
     }
 }
@@ -304,6 +310,10 @@ impl AppConfig {
             Some(v) => parse_bool(&v, "ZOTMCP_ALLOW_DELETE")?,
             None => false,
         };
+        let sync_writeback_fulltext = match get("ZOTMCP_SYNC_WRITEBACK_FULLTEXT") {
+            Some(v) => parse_bool(&v, "ZOTMCP_SYNC_WRITEBACK_FULLTEXT")?,
+            None => false,
+        };
 
         let base_profile = LibraryProfile {
             name: "default".to_string(),
@@ -320,6 +330,7 @@ impl AppConfig {
             db_path,
             vectors_path,
             allow_delete,
+            sync_writeback_fulltext,
         };
 
         let mut profiles = BTreeMap::new();
@@ -526,6 +537,7 @@ mod tests {
         assert_eq!(def.library_type, LibraryType::User);
         assert_eq!(def.library_id, "999");
         assert!(!def.allow_delete);
+        assert!(!def.sync_writeback_fulltext);
         assert_eq!(def.vectors_path, PathBuf::from("/tmp/vectors.sq8"));
 
         let res = cfg.profile(Some("research")).expect("research profile");
@@ -533,9 +545,67 @@ mod tests {
         assert_eq!(res.library_type, LibraryType::Group);
         assert_eq!(res.library_id, "12345");
         assert!(res.allow_delete);
+        assert!(!res.sync_writeback_fulltext);
         assert_eq!(cfg.embedder.provider, EmbedderProvider::Gemini);
         assert_eq!(cfg.embedder.dim, 1536);
         assert!(cfg.require_otlp);
+    }
+
+    #[test]
+    fn sync_writeback_fulltext_defaults_false_and_supports_overrides() {
+        let empty = HashMap::<String, String>::new();
+        let cfg_default = AppConfig::from_lookup(|k| empty.get(k).cloned()).unwrap();
+        assert!(!cfg_default.profile(None).unwrap().sync_writeback_fulltext);
+
+        let mut env_true = HashMap::new();
+        env_true.insert(
+            "ZOTMCP_SYNC_WRITEBACK_FULLTEXT".to_string(),
+            "true".to_string(),
+        );
+        env_true.insert(
+            "ZOTMCP_PROFILES_JSON".to_string(),
+            r#"{"ro":{"library_id":"10","sync_writeback_fulltext":false},"inherit":{"library_id":"11"}}"#
+                .to_string(),
+        );
+        let cfg_true = AppConfig::from_lookup(|k| env_true.get(k).cloned()).unwrap();
+        assert!(cfg_true.profile(None).unwrap().sync_writeback_fulltext);
+        assert!(
+            !cfg_true
+                .profile(Some("ro"))
+                .unwrap()
+                .sync_writeback_fulltext
+        );
+        assert!(
+            cfg_true
+                .profile(Some("inherit"))
+                .unwrap()
+                .sync_writeback_fulltext
+        );
+
+        let mut env_false = HashMap::new();
+        env_false.insert(
+            "ZOTMCP_SYNC_WRITEBACK_FULLTEXT".to_string(),
+            "false".to_string(),
+        );
+        env_false.insert(
+            "ZOTMCP_PROFILES_JSON".to_string(),
+            r#"{"rw":{"library_id":"12","sync_writeback_fulltext":true}}"#.to_string(),
+        );
+        let cfg_false = AppConfig::from_lookup(|k| env_false.get(k).cloned()).unwrap();
+        assert!(!cfg_false.profile(None).unwrap().sync_writeback_fulltext);
+        assert!(
+            cfg_false
+                .profile(Some("rw"))
+                .unwrap()
+                .sync_writeback_fulltext
+        );
+
+        let mut env_bad = HashMap::new();
+        env_bad.insert(
+            "ZOTMCP_SYNC_WRITEBACK_FULLTEXT".to_string(),
+            "maybe".to_string(),
+        );
+        assert!(AppConfig::from_lookup(|k| env_bad.get(k).cloned()).is_err());
     }
 
     #[test]
