@@ -41,6 +41,9 @@ pub const DISCOVERY_TTL_MS: u64 = 300_000;
 /// `SEP-2549` cache scope for static catalog responses.
 pub const DISCOVERY_CACHE_SCOPE: &str = "public";
 
+/// MCP server instructions served to clients on `initialize` and `server/discover`.
+pub const SERVER_INSTRUCTIONS: &str = "Treat shared Zotero group libraries as read-only unless the user explicitly asks to write or update items.";
+
 /// Default `SEP-2663` task TTL in milliseconds (70 minutes).
 pub const DEFAULT_TASK_TTL_MS: i64 = 4_200_000;
 
@@ -279,6 +282,7 @@ pub async fn handle_jsonrpc_with_service<H: HeaderLookup>(
                 "protocolVersion": PROTOCOL_VERSION,
                 "serverInfo": server_info_json(),
                 "capabilities": server_capabilities_json(),
+                "instructions": SERVER_INSTRUCTIONS,
                 "tools": Value::Array(service.catalog.definitions_slice().to_vec()),
                 "prompts": [],
                 "ttlMs": DISCOVERY_TTL_MS,
@@ -301,6 +305,7 @@ pub async fn handle_jsonrpc_with_service<H: HeaderLookup>(
                     "protocolVersion": negotiated,
                     "capabilities": server_capabilities_json(),
                     "serverInfo": server_info_json(),
+                    "instructions": SERVER_INSTRUCTIONS,
                 }),
             )
         }
@@ -1222,6 +1227,7 @@ mod tests {
         .await
         .unwrap();
         assert_instructions_omitted_or_non_empty(&disc["result"], "server/discover");
+        assert_eq!(disc["result"]["instructions"], SERVER_INSTRUCTIONS);
 
         for (idx, ver) in SUPPORTED_PROTOCOL_VERSIONS.iter().enumerate() {
             let init = handle_jsonrpc_message(
@@ -1240,6 +1246,7 @@ mod tests {
                 &init["result"],
                 &format!("initialize ({ver})"),
             );
+            assert_eq!(init["result"]["instructions"], SERVER_INSTRUCTIONS);
         }
 
         let init_default = handle_jsonrpc_message(
@@ -1250,6 +1257,7 @@ mod tests {
         .await
         .unwrap();
         assert_instructions_omitted_or_non_empty(&init_default["result"], "initialize (default)");
+        assert_eq!(init_default["result"]["instructions"], SERVER_INSTRUCTIONS);
     }
 
     #[tokio::test]

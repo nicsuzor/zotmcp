@@ -209,6 +209,10 @@ async fn http_discover_dual_era_initialize_and_sep2549_caching() {
     );
     assert_instructions_omitted_or_non_empty(&disc1["result"], "server/discover");
     assert_eq!(
+        res1.get("instructions"),
+        Some(&json!(zotmcp::mcp::SERVER_INSTRUCTIONS))
+    );
+    assert_eq!(
         res1.get("capabilities"),
         Some(&json!({
             "tools": { "listChanged": false },
@@ -332,6 +336,10 @@ async fn http_discover_dual_era_initialize_and_sep2549_caching() {
         );
         assert_eq!(body["result"]["protocolVersion"], ver);
         assert_instructions_omitted_or_non_empty(&body["result"], &format!("initialize ({ver})"));
+        assert_eq!(
+            body["result"]["instructions"],
+            json!(zotmcp::mcp::SERVER_INSTRUCTIONS)
+        );
         assert_eq!(
             body["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"],
             json!({})
