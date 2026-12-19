@@ -664,7 +664,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let title_folded = fold_diacritics(&item.title);
         let creators_folded = fold_diacritics(&item.creators);
-        let doi_norm = item.doi.as_deref().and_then(normalize_doi);
+        let doi_norm = extract_normalized_doi(item.doi.as_deref(), item.extra.as_deref());
 
         tx.execute(
             r#"
@@ -1407,6 +1407,47 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Fallback lookup for pre-existing databases where `items.doi` is NULL
+    /// but the normalized DOI is present in `items.extra`.
+    pub fn find_item_by_extra_doi(
+        &self,
+        library_id: &str,
+        norm_doi: &str,
+    ) -> Result<Option<ItemRecord>> {
+        let needle = format!("%{}%", escape_like(&norm_doi.to_ascii_lowercase()));
+        let keys = {
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT item_key
+                FROM items
+                WHERE library_id = ?1
+                  AND item_type NOT IN ('attachment', 'note', 'annotation')
+                  AND extra IS NOT NULL
+                  AND LOWER(extra) LIKE ?2 ESCAPE '\'
+                LIMIT 20
+                "#,
+            )?;
+            let rows = stmt.query_map(params![library_id, needle], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        for item in self.get_items_by_keys(&keys)? {
+            if extract_normalized_doi(item.doi.as_deref(), item.extra.as_deref()).as_deref()
+                == Some(norm_doi)
+            {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
     }
 
     /// Arm B: FTS5 weighted `bm25()` search (`title`=10.0, `creators`=8.0, `citation_key`=8.0,

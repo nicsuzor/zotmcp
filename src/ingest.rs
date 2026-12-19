@@ -615,8 +615,80 @@ impl IngestResolver {
                 for item in [tr, cr, oa, upw, ax, cl].into_iter().flatten() {
                     records.push(item);
                 }
+
+                if doi.is_none() && arxiv_id.is_none() {
+                    let mut parsed_cit: Option<PartialSourceRecord> = None;
+                    if let Some(q) = req
+                        .query
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != url)
+                    {
+                        if let Some(cit) = parse_legal_citation(q) {
+                            parsed_cit = Some(cit.clone());
+                            records.push(cit);
+                        }
+                    }
+
+                    // If translation-server /web returned nothing (e.g. Cloudflare 403/500),
+                    // fall back to Crossref + OpenAlex bibliographic search when we have metadata hints.
+                    if records.iter().all(|r| r.source == "citation_parser") {
+                        let bib_q = if let Some(t) = req
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let mut parts = vec![t.to_string()];
+                            if !req.authors.is_empty() {
+                                parts.push(req.authors.join(" "));
+                            }
+                            if let Some(y) = req.year {
+                                parts.push(y.to_string());
+                            }
+                            parts.join(" ")
+                        } else if let Some(cit) = &parsed_cit {
+                            let mut parts = Vec::new();
+                            if let Some(t) = cit.title.as_deref().filter(|s| !s.is_empty()) {
+                                parts.push(t.to_string());
+                            }
+                            for c in &cit.creators {
+                                let d = c.display_name();
+                                if !d.is_empty() {
+                                    parts.push(d);
+                                }
+                            }
+                            if let Some(y) = cit.published_other.as_deref() {
+                                parts.push(y.to_string());
+                            }
+                            parts.join(" ")
+                        } else if let Some(q) = req
+                            .query
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != url)
+                        {
+                            q.to_string()
+                        } else {
+                            String::new()
+                        };
+
+                        if !bib_q.trim().is_empty() {
+                            let (cr_q, oa_q) = tokio::join!(
+                                self.fetch_crossref_query(&bib_q, cx),
+                                self.fetch_openalex_query(&bib_q, cx),
+                            );
+                            for item in [cr_q, oa_q].into_iter().flatten() {
+                                records.push(item);
+                            }
+                        }
+                    }
+                }
             }
             QueryClassification::Bibliographic { query } => {
+                if let Some(cit) = parse_legal_citation(query) {
+                    records.push(cit);
+                }
                 let loc_cql = format!("dc.title=\"{}\"", query.replace('"', " "));
                 let (cr, oa, doab, oapen, ol, gb, loc, cl, ax) = tokio::join!(
                     self.fetch_crossref_query(query, cx),
@@ -2702,18 +2774,23 @@ fn find_duplicate_item(
     library_id: &str,
     work: &NormalizedWork,
 ) -> Result<Option<ItemRecord>> {
-    // 1) Normalized DOI
-    if let Some(doi) = &work.doi {
+    // 1) Normalized DOI (indexed column + fallback scan of `extra` for pre-existing DBs)
+    if let Some(raw_doi) = &work.doi {
+        let norm_doi =
+            normalize_doi(raw_doi).unwrap_or_else(|| raw_doi.trim().to_ascii_lowercase());
         let keys = db.filter_items_sql(
             &ItemSqlFilter {
                 library_id: Some(library_id.to_string()),
-                doi: Some(doi.clone()),
+                doi: Some(norm_doi.clone()),
                 exclude_attachments_and_notes: true,
                 ..Default::default()
             },
             5,
         )?;
         if let Some(item) = db.get_items_by_keys(&keys)?.into_iter().next() {
+            return Ok(Some(item));
+        }
+        if let Some(item) = db.find_item_by_extra_doi(library_id, &norm_doi)? {
             return Ok(Some(item));
         }
     }
@@ -2737,32 +2814,95 @@ fn find_duplicate_item(
         }
     }
 
-    // 3) Exact normalized title + first author + year
-    if !work.title.trim().is_empty() && work.year.is_some() {
-        let target_title = fold_title_for_dedup(&work.title);
-        let target_author = work
-            .creators
-            .first()
-            .map(ZoteroCreator::surname_key)
-            .unwrap_or_default();
-        if !target_title.is_empty() && !target_author.is_empty() {
+    // 3) Editorial-prefix-stripped, subtitle-aware title + first-author surname + year ± 1
+    if !work.title.trim().is_empty() {
+        if let Some(first_creator) = work.creators.first() {
+            let (target_full, target_main, target_sub) = split_title_for_dedup(&work.title);
+            let target_surname = first_creator.surname_key();
+            let target_author_token = target_surname
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .to_string();
+            if !target_full.is_empty() && !target_author_token.is_empty() {
+                let keys = db.filter_items_sql(
+                    &ItemSqlFilter {
+                        library_id: Some(library_id.to_string()),
+                        author: Some(target_author_token),
+                        year_from: work.year.map(|y| y - 1),
+                        year_to: work.year.map(|y| y + 1),
+                        exclude_attachments_and_notes: true,
+                        ..Default::default()
+                    },
+                    500,
+                )?;
+                let mut tier_a_matches: Vec<(i32, ItemRecord)> = Vec::new();
+                let mut tier_b_matches: Vec<ItemRecord> = Vec::new();
+                let target_full_word_count = target_full.split_whitespace().count();
+
+                for item in db.get_items_by_keys(&keys)? {
+                    if !surnames_match(first_creator, &item.creators) {
+                        continue;
+                    }
+                    let (year_diff, allow_tier_b) = match (work.year, item.year) {
+                        (Some(wy), Some(ey)) => {
+                            let diff = (wy - ey).abs();
+                            if diff > 1 {
+                                continue;
+                            }
+                            (diff, true)
+                        }
+                        _ => {
+                            if target_full_word_count < 3 {
+                                continue;
+                            }
+                            (2, false)
+                        }
+                    };
+
+                    let (existing_full, existing_main, existing_sub) =
+                        split_title_for_dedup(&item.title);
+                    if existing_full == target_full {
+                        tier_a_matches.push((year_diff, item));
+                    } else if allow_tier_b
+                        && target_sub.is_none() != existing_sub.is_none()
+                        && existing_main == target_main
+                        && is_specific_main_title(&target_main)
+                    {
+                        tier_b_matches.push(item);
+                    }
+                }
+
+                if !tier_a_matches.is_empty() {
+                    tier_a_matches.sort_by_key(|(diff, _)| *diff);
+                    return Ok(tier_a_matches.into_iter().next().map(|(_, item)| item));
+                }
+                if tier_b_matches.len() == 1 {
+                    return Ok(tier_b_matches.into_iter().next());
+                }
+            }
+        }
+    }
+
+    // 4) Exact normalized URL fallback for authorless webpages (no DOI/ISBN/creators)
+    if work.doi.is_none() && work.isbn.is_none() && work.creators.is_empty() {
+        if let Some(target_url) = work.url.as_deref().and_then(normalize_url_for_dedup) {
             let keys = db.filter_items_sql(
                 &ItemSqlFilter {
                     library_id: Some(library_id.to_string()),
-                    title: Some(work.title.clone()),
-                    year_from: work.year,
-                    year_to: work.year,
+                    item_type: Some(work.item_type.clone()),
                     exclude_attachments_and_notes: true,
                     ..Default::default()
                 },
-                50,
+                2_000,
             )?;
             for item in db.get_items_by_keys(&keys)? {
-                let existing_title = fold_title_for_dedup(&item.title);
-                let existing_author = first_surname_from_db_creators(&item.creators);
-                if existing_title == target_title
-                    && existing_author == target_author
-                    && item.year == work.year
+                if item
+                    .url
+                    .as_deref()
+                    .and_then(normalize_url_for_dedup)
+                    .as_deref()
+                    == Some(target_url.as_str())
                 {
                     return Ok(Some(item));
                 }
@@ -2844,8 +2984,62 @@ fn isbns_match(a: &str, b: &str) -> bool {
     matches!((core(a), core(b)), (Some(ca), Some(cb)) if ca == cb)
 }
 
-fn fold_title_for_dedup(title: &str) -> String {
-    nfkd_ascii_tokens(title).join(" ")
+const EDITORIAL_PREFIXES: &[&str] = &[
+    "commentary",
+    "editorial",
+    "perspective",
+    "viewpoint",
+    "original article",
+    "research article",
+    "article",
+    "essay",
+    "feature",
+    "short report",
+    "brief report",
+];
+
+fn strip_editorial_prefix(title: &str) -> &str {
+    let original = title.trim();
+    let mut cur = original;
+    while let Some((prefix, rest)) = cur.split_once(':') {
+        let norm_prefix = prefix.trim().to_ascii_lowercase();
+        if EDITORIAL_PREFIXES.contains(&norm_prefix.as_str()) {
+            let trimmed_rest = rest.trim();
+            if trimmed_rest.is_empty() {
+                return original;
+            }
+            cur = trimmed_rest;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn split_title_for_dedup(title: &str) -> (String, String, Option<String>) {
+    let stripped = strip_editorial_prefix(title);
+    let full = nfkd_ascii_tokens(stripped).join(" ");
+    for delim in [":", " — ", " – ", " - "] {
+        if let Some((left, right)) = stripped.split_once(delim) {
+            let main_tokens = nfkd_ascii_tokens(left);
+            let sub_tokens = nfkd_ascii_tokens(right);
+            if !main_tokens.is_empty() && !sub_tokens.is_empty() {
+                return (full, main_tokens.join(" "), Some(sub_tokens.join(" ")));
+            }
+        }
+    }
+    (full.clone(), full, None)
+}
+
+fn is_specific_main_title(main_folded: &str) -> bool {
+    if main_folded.len() < 12 {
+        return false;
+    }
+    let non_stop = main_folded
+        .split_whitespace()
+        .filter(|tok| !ENGLISH_STOP_WORDS.contains(tok))
+        .count();
+    non_stop >= 2
 }
 
 fn first_surname_from_db_creators(creators: &str) -> String {
@@ -2853,9 +3047,196 @@ fn first_surname_from_db_creators(creators: &str) -> String {
     let surname = if let Some((last, _)) = first.split_once(',') {
         last.trim()
     } else {
-        first
+        first.split_whitespace().last().unwrap_or("")
     };
     fold_diacritics(surname)
+}
+
+fn surnames_match(work_creator: &ZoteroCreator, db_creators: &str) -> bool {
+    let target = work_creator.surname_key();
+    let existing = first_surname_from_db_creators(db_creators);
+    if target.is_empty() || existing.is_empty() {
+        return false;
+    }
+    if target == existing {
+        return true;
+    }
+    matches!(
+        (target.split_whitespace().last(), existing.split_whitespace().last()),
+        (Some(t_last), Some(e_last)) if !t_last.is_empty() && t_last == e_last
+    )
+}
+
+fn normalize_url_for_dedup(raw: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let _ = parsed.set_scheme(&scheme);
+    if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+        let _ = parsed.set_host(Some(&host));
+    }
+    if matches!(
+        (scheme.as_str(), parsed.port()),
+        ("http", Some(80)) | ("https", Some(443))
+    ) {
+        let _ = parsed.set_port(None);
+    }
+    let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+    parsed.set_path(if trimmed_path.is_empty() {
+        "/"
+    } else {
+        &trimmed_path
+    });
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
+
+/// Parse an AGLC, Bluebook, or journal-first law-review citation into a `PartialSourceRecord`.
+fn parse_legal_citation(raw: &str) -> Option<PartialSourceRecord> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Extract optional trailing URL.
+    let trailing_url_re = Regex::new(r",?\s*(https?://\S+)\s*$").ok()?;
+    let (body, extracted_url) = if let Some(caps) = trailing_url_re.captures(trimmed) {
+        let m = caps.get(0)?;
+        let u = caps.get(1)?.as_str().trim_end_matches([',', ';', '.']);
+        (trimmed[..m.start()].trim(), Some(u.to_string()))
+    } else {
+        (trimmed, None)
+    };
+    let body = body.trim_end_matches([',', ';']).trim();
+    if body.is_empty() {
+        return None;
+    }
+
+    // Form 1 (volume-first: AGLC & Bluebook):
+    // e.g. "(2017) 41(1) Melbourne University Law Review 284"
+    //      "40(4) Sydney Law Review 469"
+    //      "131 Harv. L. Rev. 1598 (2018)"
+    let form1_re = Regex::new(
+        r"(?:\(\s*(\d{4})\s*\)\s+)?(\d{1,4})(?:\s*\(\s*(\d{1,3})\s*\))?\s+([A-Z][A-Za-z0-9.&'\-\s]{2,80}?)\s+(\d{1,6}(?:[-–]\d{1,6})?)(?:\s*\(\s*(\d{4})\s*\))?\s*$",
+    )
+    .ok()?;
+
+    // Form 2 (journal-first):
+    // e.g. "Berkeley Tech LJ 27(3) 1259"
+    let form2_re = Regex::new(
+        r"([A-Z][A-Za-z0-9.&'\-\s]{2,80}?)\s+(\d{1,4})(?:\s*\(\s*(\d{1,3})\s*\))?\s+(\d{1,6}(?:[-–]\d{1,6})?)(?:\s*\(\s*(\d{4})\s*\))?\s*$",
+    )
+    .ok()?;
+
+    let (prefix_end, mut year, volume, issue, pub_title, pages) =
+        if let Some(caps) = form1_re.captures(body) {
+            let full = caps.get(0)?;
+            let y = caps
+                .get(1)
+                .or_else(|| caps.get(6))
+                .and_then(|m| m.as_str().parse::<i32>().ok());
+            (
+                full.start(),
+                y,
+                caps.get(2)?.as_str().trim().to_string(),
+                caps.get(3).map(|m| m.as_str().trim().to_string()),
+                caps.get(4)?.as_str().trim().to_string(),
+                caps.get(5)?.as_str().trim().to_string(),
+            )
+        } else {
+            let caps = form2_re.captures(body)?;
+            let full = caps.get(0)?;
+            let y = caps.get(5).and_then(|m| m.as_str().parse::<i32>().ok());
+            (
+                full.start(),
+                y,
+                caps.get(2)?.as_str().trim().to_string(),
+                caps.get(3).map(|m| m.as_str().trim().to_string()),
+                caps.get(1)?.as_str().trim().to_string(),
+                caps.get(4)?.as_str().trim().to_string(),
+            )
+        };
+
+    // Validate journal container title.
+    if pub_title.is_empty()
+        || pub_title.contains(',')
+        || !pub_title.chars().any(|c| c.is_ascii_alphabetic())
+        || pub_title
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace())
+    {
+        return None;
+    }
+
+    let prefix = body[..prefix_end].trim_end_matches([',', ';', ' ']).trim();
+    if prefix.is_empty() {
+        return None;
+    }
+
+    // Parse authors and title from prefix.
+    let quoted_re = Regex::new(
+        r#"^(.*?)["'\u{2018}\u{201C}]([^"'\u{2019}\u{201D}]{4,})["'\u{2019}\u{201D}][,\s]*$"#,
+    )
+    .ok()?;
+    let (authors_raw, title_raw) = if let Some(caps) = quoted_re.captures(prefix) {
+        (
+            caps.get(1)?.as_str().trim_end_matches([',', ';', ' ']),
+            caps.get(2)?.as_str().trim(),
+        )
+    } else if let Some((left, right)) = prefix.split_once(',') {
+        (left.trim(), right.trim())
+    } else {
+        return None;
+    };
+
+    let title = title_raw
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}'
+            ) || c == ','
+                || c.is_whitespace()
+        })
+        .to_string();
+    if title.len() < 3 {
+        return None;
+    }
+
+    let mut authors_clean = authors_raw.trim().to_string();
+    let trailing_year_re =
+        Regex::new(r"(?:\(\s*((?:18|19|20|21)\d{2})\s*\)|((?:18|19|20|21)\d{2}))\s*$").ok()?;
+    if let Some(caps) = trailing_year_re.captures(&authors_clean) {
+        if year.is_none() {
+            year = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .and_then(|m| m.as_str().parse::<i32>().ok());
+        }
+        let m = caps.get(0)?;
+        authors_clean = authors_clean[..m.start()].trim().to_string();
+    }
+
+    let author_split_re = Regex::new(r"(?i)\s+(?:and|&)\s+|\s*;\s*").ok()?;
+    let creators: Vec<ZoteroCreator> = author_split_re
+        .split(&authors_clean)
+        .filter_map(parse_freeform_creator)
+        .collect();
+
+    Some(PartialSourceRecord {
+        source: "citation_parser".to_string(),
+        item_type: Some("journalArticle".to_string()),
+        title: Some(title),
+        creators,
+        published_other: year.map(|y| y.to_string()),
+        url: extracted_url,
+        publication_title: Some(pub_title),
+        volume: Some(volume),
+        issue,
+        pages: Some(pages),
+        ..Default::default()
+    })
 }
 
 fn extract_posted_item_key_and_version(
@@ -3176,7 +3557,8 @@ fn merge_source_records(
             "courtlistener" => 8,
             "translation_server" => 9,
             "unpaywall" => 10,
-            _ => 11,
+            "citation_parser" => 11,
+            _ => 12,
         }
     };
 
@@ -3210,6 +3592,7 @@ fn merge_source_records(
         .unwrap_or_else(|| match class {
             QueryClassification::Arxiv { .. } => "preprint".to_string(),
             QueryClassification::Isbn { .. } => "book".to_string(),
+            QueryClassification::Url { .. } => "webpage".to_string(),
             _ => "journalArticle".to_string(),
         });
 
@@ -3344,6 +3727,13 @@ fn merge_source_records(
     out.url = sorted
         .iter()
         .find_map(|r| r.url.clone())
+        .or_else(|| {
+            req.url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .or_else(|| out.doi.as_ref().map(|d| format!("https://doi.org/{d}")))
         .or_else(|| match class {
             QueryClassification::Url { url, .. } => Some(url.clone()),
@@ -5848,5 +6238,281 @@ mod tests {
                 >= 5,
             "expected child OTel HTTP spans for concurrent fan-out and Zotero writes"
         );
+    }
+
+    #[test]
+    fn parses_aglc_bluebook_journal_first_and_rejects_non_citations() {
+        let aglc = parse_legal_citation(
+            "Mason and Czapski, Regulating Cyber-Racism, (2017) 41(1) Melbourne University Law Review 284, https://www.austlii.edu.au/au/journals/MULR/2017/26.html",
+        )
+        .expect("AGLC citation must parse");
+        assert_eq!(aglc.source, "citation_parser");
+        assert_eq!(aglc.item_type.as_deref(), Some("journalArticle"));
+        assert_eq!(aglc.title.as_deref(), Some("Regulating Cyber-Racism"));
+        assert_eq!(aglc.creators.len(), 2);
+        assert_eq!(aglc.creators[0].surname_key(), "mason");
+        assert_eq!(aglc.creators[1].surname_key(), "czapski");
+        assert_eq!(aglc.published_other.as_deref(), Some("2017"));
+        assert_eq!(
+            aglc.publication_title.as_deref(),
+            Some("Melbourne University Law Review")
+        );
+        assert_eq!(aglc.volume.as_deref(), Some("41"));
+        assert_eq!(aglc.issue.as_deref(), Some("1"));
+        assert_eq!(aglc.pages.as_deref(), Some("284"));
+        assert_eq!(
+            aglc.url.as_deref(),
+            Some("https://www.austlii.edu.au/au/journals/MULR/2017/26.html")
+        );
+
+        let no_paren_year = parse_legal_citation(
+            "Pappalardo and Suzor 2018, The Liability of Australian Online Intermediaries, 40(4) Sydney Law Review 469",
+        )
+        .expect("law citation with year after authors must parse");
+        assert_eq!(
+            no_paren_year.title.as_deref(),
+            Some("The Liability of Australian Online Intermediaries")
+        );
+        assert_eq!(no_paren_year.published_other.as_deref(), Some("2018"));
+        assert_eq!(
+            no_paren_year.publication_title.as_deref(),
+            Some("Sydney Law Review")
+        );
+        assert_eq!(no_paren_year.volume.as_deref(), Some("40"));
+        assert_eq!(no_paren_year.issue.as_deref(), Some("4"));
+        assert_eq!(no_paren_year.pages.as_deref(), Some("469"));
+
+        let bluebook = parse_legal_citation(
+            "Kate Klonick, \"The New Governors\", 131 Harv. L. Rev. 1598 (2018)",
+        )
+        .expect("Bluebook citation must parse");
+        assert_eq!(bluebook.title.as_deref(), Some("The New Governors"));
+        assert_eq!(bluebook.publication_title.as_deref(), Some("Harv. L. Rev."));
+        assert_eq!(bluebook.volume.as_deref(), Some("131"));
+        assert_eq!(bluebook.issue, None);
+        assert_eq!(bluebook.pages.as_deref(), Some("1598"));
+        assert_eq!(bluebook.published_other.as_deref(), Some("2018"));
+
+        let journal_first = parse_legal_citation(
+            "Picker 2012, Private Digital Libraries and Orphan Works, Berkeley Tech LJ 27(3) 1259",
+        )
+        .expect("journal-first citation must parse");
+        assert_eq!(
+            journal_first.title.as_deref(),
+            Some("Private Digital Libraries and Orphan Works")
+        );
+        assert_eq!(
+            journal_first.publication_title.as_deref(),
+            Some("Berkeley Tech LJ")
+        );
+        assert_eq!(journal_first.volume.as_deref(), Some("27"));
+        assert_eq!(journal_first.issue.as_deref(), Some("3"));
+        assert_eq!(journal_first.pages.as_deref(), Some("1259"));
+        assert_eq!(journal_first.published_other.as_deref(), Some("2012"));
+
+        assert!(parse_legal_citation("Digital Constitutionalism Suzor 2020").is_none());
+        assert!(parse_legal_citation("Plain search query without citation").is_none());
+    }
+
+    #[test]
+    fn dedup_matcher_handles_extra_doi_editorial_prefix_subtitles_and_negative_controls() {
+        let db = Database::open_in_memory().unwrap();
+        let lib = "9000001";
+
+        let seed = |key: &str,
+                    title: &str,
+                    creators: &str,
+                    year: Option<i32>,
+                    doi: Option<&str>,
+                    extra: Option<&str>,
+                    url: Option<&str>| {
+            db.upsert_item(&ItemRecord {
+                item_key: key.to_string(),
+                library_id: lib.to_string(),
+                parent_item_key: None,
+                item_type: "journalArticle".to_string(),
+                title: title.to_string(),
+                creators: creators.to_string(),
+                year,
+                date_raw: year.map(|y| y.to_string()),
+                doi: doi.map(str::to_string),
+                citation_key: format!("cit_{key}"),
+                abstract_text: String::new(),
+                url: url.map(str::to_string),
+                extra: extra.map(str::to_string),
+                bib_csl: None,
+                status: "complete".to_string(),
+                indexed_pages: 0,
+                total_pages: 0,
+                indexed_chars: 0,
+                version: 1,
+                raw_json: "{}".to_string(),
+                tags: Vec::new(),
+                collections: Vec::new(),
+            })
+            .unwrap();
+        };
+
+        seed(
+            "POEL2019",
+            "Platformisation",
+            "Poell, Thomas; Nieborg, David; Dijck, José van",
+            Some(2019),
+            None,
+            Some("DOI: 10.14763/2019.4.1425"),
+            Some("https://policyreview.info/concepts/platformisation"),
+        );
+        seed(
+            "GILL2020",
+            "Commentary: Content moderation, AI, and the question of scale",
+            "Gillespie, Tarleton",
+            Some(2020),
+            None,
+            None,
+            None,
+        );
+        seed(
+            "KLON2018",
+            "THE NEW GOVERNORS: THE PEOPLE, RULES, AND PROCESSES GOVERNING ONLINE SPEECH",
+            "Klonick, Kate",
+            Some(2017),
+            None,
+            None,
+            None,
+        );
+        seed(
+            "SUZO2018",
+            "Digital Constitutionalism: Using the Rule of Law to Evaluate the Legitimacy of Governance by Platforms",
+            "Suzor, Nicolas",
+            Some(2018),
+            None,
+            None,
+            None,
+        );
+        seed(
+            "CELE2018",
+            "\"Digital constitutionalism\": Mapping the constitutional response to Digital Technology's Challenges",
+            "Celeste, Edoardo",
+            Some(2018),
+            None,
+            None,
+            None,
+        );
+        seed(
+            "GILL2022",
+            "Do Not Recommend? Reduction as a Form of Content Moderation",
+            "Gillespie, Tarleton",
+            Some(2022),
+            None,
+            None,
+            None,
+        );
+        seed(
+            "CRAW2016",
+            "What is a flag for? Social media reporting tools and the vocabulary of complaint",
+            "Crawford, Kate; Gillespie, Tarleton",
+            Some(2014),
+            None,
+            None,
+            None,
+        );
+
+        // DOI-in-extra
+        let poel = find_duplicate_item(
+            &db,
+            lib,
+            &NormalizedWork {
+                item_type: "journalArticle".to_string(),
+                title: "Platformisation".to_string(),
+                doi: Some("10.14763/2019.4.1425".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(poel.as_ref().map(|i| i.item_key.as_str()), Some("POEL2019"));
+
+        // Editorial prefix stripping ("Commentary:")
+        let gill = find_duplicate_item(
+            &db,
+            lib,
+            &NormalizedWork {
+                item_type: "journalArticle".to_string(),
+                title: "Content moderation, AI, and the question of scale".to_string(),
+                creators: vec![ZoteroCreator {
+                    creator_type: "author".to_string(),
+                    first_name: Some("Tarleton".to_string()),
+                    last_name: Some("Gillespie".to_string()),
+                    name: None,
+                    orcid: None,
+                }],
+                year: Some(2020),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(gill.as_ref().map(|i| i.item_key.as_str()), Some("GILL2020"));
+
+        // Uppercase + year ± 1 + one-sided subtitle match
+        let klon = find_duplicate_item(
+            &db,
+            lib,
+            &NormalizedWork {
+                item_type: "journalArticle".to_string(),
+                title: "The New Governors".to_string(),
+                creators: vec![ZoteroCreator {
+                    creator_type: "author".to_string(),
+                    first_name: Some("Kate".to_string()),
+                    last_name: Some("Klonick".to_string()),
+                    name: None,
+                    orcid: None,
+                }],
+                year: Some(2018),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(klon.as_ref().map(|i| i.item_key.as_str()), Some("KLON2018"));
+
+        // Negative control: both titles have subtitles that differ -> MUST NOT match
+        let cele2019 = find_duplicate_item(
+            &db,
+            lib,
+            &NormalizedWork {
+                item_type: "journalArticle".to_string(),
+                title: "Digital constitutionalism: a new systematic theorisation".to_string(),
+                creators: vec![ZoteroCreator {
+                    creator_type: "author".to_string(),
+                    first_name: Some("Edoardo".to_string()),
+                    last_name: Some("Celeste".to_string()),
+                    name: None,
+                    orcid: None,
+                }],
+                year: Some(2019),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cele2019.is_none());
+
+        // Negative control: Corrigendum must NOT strip editorial prefix and match original
+        let corrigendum = find_duplicate_item(
+            &db,
+            lib,
+            &NormalizedWork {
+                item_type: "journalArticle".to_string(),
+                title: "Corrigendum: Content moderation, AI, and the question of scale".to_string(),
+                creators: vec![ZoteroCreator {
+                    creator_type: "author".to_string(),
+                    first_name: Some("Tarleton".to_string()),
+                    last_name: Some("Gillespie".to_string()),
+                    name: None,
+                    orcid: None,
+                }],
+                year: Some(2020),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(corrigendum.is_none());
     }
 }
