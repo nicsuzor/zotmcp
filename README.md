@@ -136,7 +136,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The tests use local mock servers and never contact Zotero or any other outside service. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for storage, search, and tracing internals.
+The tests use local mock servers and never contact Zotero or any other outside service.
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Storage, hybrid search, sync guard, scope boundaries, MCP `2026-07-28` surface, and OpenTelemetry internals
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — GHCR container distribution, volume permissions, and compose deployment
+- [docs/ingestion-routes.md](docs/ingestion-routes.md) — Scholarly source-class route viability
+- [docs/ingestion-test-cases.md](docs/ingestion-test-cases.md) — 18-case scholarly ingestion and deduplication benchmark
+- [docs/decisions/citation-key-betterbibtex.md](docs/decisions/citation-key-betterbibtex.md) — Zotero native `citationKey` vs `Extra` and BetterBibTeX decision record
 
 ## Licence
 
