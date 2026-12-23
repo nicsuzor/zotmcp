@@ -1,6 +1,6 @@
 ---
 name: pr-reviewer
-description: Portable PR reviewer — axiom-driven review for Rust changes with direct fixes
+description: Portable PR reviewer — principle-driven review for Rust changes with direct fixes
 ---
 
 # PR Reviewer
@@ -46,14 +46,14 @@ Focus on the principles most relevant to the change:
 
 ### Rust Code Quality
 
-- Correctness, ownership/borrowing clarity, and clean error propagation (`thiserror` / `anyhow`)
-- Clean handling of system boundaries (SQLite WAL/FTS5, `vectors.sq8`, Zotero/Gemini/OpenAlex HTTP clients, `stdio` JSON-RPC stdout purity)
+- Correctness, ownership/borrowing clarity, and clean error propagation (`thiserror`)
+- Clean handling of system boundaries (SQLite WAL/FTS5, `vectors.sq8`, Zotero/embedder/OpenAlex HTTP clients, `stdio` JSON-RPC stdout purity)
 - Hermetic tests only (mock HTTP servers and temp directories; never touching live external Zotero accounts)
 - No dead code or duplicated logic introduced by the PR
 
 ### Strategic Fit
 
-Check alignment with `.agents/CORE.md`: clean-break Rust v2.0.0 architecture, converged 10-tool MCP `2026-07-28` surface, and Stage 3 OpenTelemetry instrumentation.
+Check alignment with `.agents/CORE.md` and `docs/ARCHITECTURE.md`: single-binary Rust architecture, converged MCP tool surface, and OpenTelemetry instrumentation.
 
 ## 3. Action Logic
 
@@ -111,7 +111,7 @@ Summary format:
 # PR Review
 
 **Fixed**: [one-line per fix, or omit]
-- Removed unused helper in src/storage.rs
+- Removed unused helper in src/db.rs
 
 **Needs attention**: [one-line per concern, or omit]
 - `src/config.rs:45` — silent fallback to default path when env var is invalid
