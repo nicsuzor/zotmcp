@@ -102,8 +102,7 @@ fn build_forbidden_patterns() -> Vec<(&'static str, Regex)> {
         (
             "internal crew/agent/legacy framework identifier",
             concat!(
-                "(?i)(?:\\b(?:academic",
-                "ops|ao",
+                "(?i)(?:\\b(?:ao",
                 "ps|ao",
                 "ps[-_]?pr[-_]?bot|pole",
                 "cat|face[-_ ]i",

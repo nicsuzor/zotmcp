@@ -4,6 +4,7 @@
 
 Read `.agents/INDEX.md` for repository layout and documentation locations. Do not duplicate facts that live in canonical files — read them directly:
 
+- **Project overview and [academicOps](https://github.com/nicsuzor/academicOps) framework role**: `README.md` (scope boundary in `docs/ARCHITECTURE.md`)
 - **Crate version and dependencies**: `Cargo.toml`
 - **CLI commands, flags, defaults, and environment variables**: `README.md` (source of truth: `src/cli.rs`, `src/config.rs`, `src/telemetry.rs`, plus `ARXIV_BASE_URL` in `src/ingest.rs`; container bind override in `docs/DEPLOYMENT.md`)
 - **System architecture, storage, retrieval, sync guard, MCP tool surface, and OpenTelemetry**: `docs/ARCHITECTURE.md` (tool schemas in `src/tools.rs`, protocol handlers in `src/mcp.rs`)

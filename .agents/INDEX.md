@@ -1,6 +1,6 @@
 # Repository Index
 
-- **`README.md`**: Project overview, CLI and Docker usage, interface diagrams, tool summary, environment variables, and development checks.
+- **`README.md`**: Project overview, `academicOps` framework role, CLI and Docker usage, interface diagrams, tool summary, environment variables, and development checks.
 - **`AGENTS.md` / `GEMINI.md`**: Agent entry points importing `@.agents/CORE.md`.
 - **`.agents/CORE.md`**: Developer and agent reference — canonical source pointers, fail-fast rules, core invariants, Cargo dev workflow, hermetic testing policy, and public hygiene rules.
 - **`docs/ARCHITECTURE.md`**: System architecture — SQLite WAL + FTS5 schema, `vectors.sq8` quantization, hybrid retrieval, read-only `/fulltext` sync guard, scope boundary, multi-library profiles, MCP protocol/tool surface, and OpenTelemetry.

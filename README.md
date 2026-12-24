@@ -4,6 +4,8 @@ ZotMCP lets an AI assistant search, read, and add to a [Zotero](https://www.zote
 
 It is a single Rust program that speaks the Model Context Protocol (MCP), the standard way AI assistants call external tools.
 
+ZotMCP is the Zotero reference-library MCP server in the [academicOps](https://github.com/nicsuzor/academicOps) framework (and also works standalone with any MCP client). It provides deterministic library search, full-text reading, OpenAlex lookups, and library write tools, leaving literature-discovery workflows and scholarly judgment to the client or framework (see the scope boundary in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#scope-boundary-no-literature-discovery-orchestration-in-zotmcp)).
+
 ## Run it
 
 Build from source (Rust stable):
@@ -140,6 +142,7 @@ The tests use local mock servers and never contact Zotero or any other outside s
 
 ## Documentation
 
+- [AGENTS.md](AGENTS.md) / [.agents/INDEX.md](.agents/INDEX.md) — Agent entry point, developer reference, and repository layout index
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Storage, hybrid search, sync guard, scope boundaries, MCP `2026-07-28` surface, and OpenTelemetry internals
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — GHCR container distribution, volume permissions, and compose deployment
 - [docs/ingestion-routes.md](docs/ingestion-routes.md) — Scholarly source-class route viability
